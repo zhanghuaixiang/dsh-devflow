@@ -1,0 +1,28 @@
+{
+  "name": "@local/dsh-devflow",
+  "version": "0.10.1",
+  "private": true,
+  "type": "module",
+  "description": "DevFlow: analyze uncommitted Git changes, generate test points, commit with conventional messages, and run a scope-routed agent team (P0 direct / P1 analyze / P2 implement+verify / P3 standard / P4 full) on the task board. Usage: /devflow-review; /devflow_commit feature|change|bugfix <id> [summary]; devflow_team with a pipeline for a new requirement; run a card tagged DevFlow (optionally P1-P4) to expand the team from the board.",
+  "exports": {
+    ".": "./index.js",
+    "./tool": "./src/tool.js",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs"
+  ],
+  "scripts": {
+    "test": "node --test test/analyze.test.js test/vue2.test.js test/git.test.js test/report.test.js test/commit.test.js test/commit-tool.test.js test/commit-command.test.js test/presets.test.js test/team.test.js test/board-entry.test.js",
+    "cli": "node src/cli.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

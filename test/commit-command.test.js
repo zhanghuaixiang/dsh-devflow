@@ -1,0 +1,216 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createCommitCommandHandler, createReviewCommandHandler, parseCommitInvocation } from '../src/commands.js'
+import { formatCommitMessage } from '../src/changes/commit.js'
+import { apply } from '../index.js'
+
+test('解析中文粘连形式：需求开发BASE3.2.1', () => {
+  assert.deepEqual(parseCommitInvocation('需求开发BASE3.2.1'), {
+    type: 'feature',
+    id: 'BASE3.2.1',
+    summaryHint: '',
+  })
+  assert.deepEqual(parseCommitInvocation('需求修改 BASE3.2.1 调整分页默认值'), {
+    type: 'change',
+    id: 'BASE3.2.1',
+    summaryHint: '调整分页默认值',
+  })
+  assert.deepEqual(parseCommitInvocation('缺陷修复BASE3.2.1'), {
+    type: 'bugfix',
+    id: 'BASE3.2.1',
+    summaryHint: '',
+  })
+})
+
+test('解析需求变更与 devflow-commit 前缀', () => {
+  assert.deepEqual(parseCommitInvocation('需求变更 BASE3.1.1'), {
+    type: 'change',
+    id: 'BASE3.1.1',
+    summaryHint: '',
+  })
+  assert.deepEqual(parseCommitInvocation('需求变更BASE3.1.1 调整按钮文案'), {
+    type: 'change',
+    id: 'BASE3.1.1',
+    summaryHint: '调整按钮文案',
+  })
+  assert.deepEqual(parseCommitInvocation('/devflow-commit 需求变更 BASE3.1.1'), {
+    type: 'change',
+    id: 'BASE3.1.1',
+    summaryHint: '',
+  })
+})
+
+test('解析英文形式、# 前缀与命令前缀', () => {
+  assert.deepEqual(parseCommitInvocation('feature BASE3.2.1 新增分页'), {
+    type: 'feature',
+    id: 'BASE3.2.1',
+    summaryHint: '新增分页',
+  })
+  assert.deepEqual(parseCommitInvocation('/devflow_commit change#BASE3.2.1 调整样式'), {
+    type: 'change',
+    id: 'BASE3.2.1',
+    summaryHint: '调整样式',
+  })
+})
+
+test('非法类型、编号与空输入', () => {
+  assert.match(parseCommitInvocation('hotfix BASE3.2.1').error, /无法识别/)
+  assert.match(parseCommitInvocation('feature').error, /缺少需求编号/)
+  assert.match(parseCommitInvocation('feature ../hack').error, /需求编号不合法/)
+  assert.match(parseCommitInvocation('').error, /用法/)
+})
+
+test('提交信息支持点号编号与中文类型', () => {
+  assert.equal(
+    formatCommitMessage({ type: '需求开发', id: 'BASE3.2.1', summary: '新增分页' }),
+    'feature#BASE3.2.1 新增分页',
+  )
+})
+
+test('命令 handler 注入 Agent 提示并保留确认要求', async () => {
+  const messages = []
+  const handler = createCommitCommandHandler()
+  const result = await handler({
+    rawInput: 'feature BASE3.2.1 修复白屏',
+    agent: { steer: message => messages.push(message) },
+  })
+  assert.equal(result.kind, 'success')
+  assert.equal(messages.length, 1)
+  const text = messages[0].content[0].text
+  assert.match(text, /feature（需求开发）/)
+  assert.match(text, /BASE3.2.1/)
+  assert.match(text, /修复白屏/)
+  assert.match(text, /不要传 confirmed:true/)
+})
+
+test('handler 解析失败时不启动 Agent', async () => {
+  let called = false
+  const result = await createCommitCommandHandler()({
+    rawInput: 'feature',
+    agent: { steer: () => { called = true } },
+  })
+  assert.equal(result.kind, 'error')
+  assert.equal(called, false)
+})
+
+test('review handler 注入 impact_analyze 提示', async () => {
+  const messages = []
+  const result = await createReviewCommandHandler()({
+    rawInput: 'src/components/Button.vue',
+    agent: { steer: message => messages.push(message) },
+  })
+  assert.equal(result.kind, 'success')
+  assert.equal(messages.length, 1)
+  const text = messages[0].content[0].text
+  assert.match(text, /impact_analyze/)
+  assert.match(text, /src\/components\/Button\.vue/)
+})
+
+test('review handler 要求先确认工作区确有改动，没有就不硬跑', async () => {
+  const messages = []
+  await createReviewCommandHandler()({
+    rawInput: '',
+    agent: { steer: message => messages.push(message) },
+  })
+  const text = messages[0].content[0].text
+  assert.match(text, /先确认工作区确实有未提交改动/)
+  assert.match(text, /没有可分析的变更/)
+  assert.match(text, /noChanges/)
+})
+
+test('review skill 的 whenToUse 限定为「确实改过代码」，纯分析不加载', () => {
+  const skills = []
+  apply({ tools: { register: () => {} }, get: name => (name === 'skills' ? { register: skill => skills.push(skill) } : undefined) }, {})
+  const review = skills.find(skill => skill.name === 'devflow-review')
+  assert.ok(review)
+  assert.match(review.whenToUse, /确实改动过代码/)
+  assert.match(review.whenToUse, /纯分析/)
+  assert.match(review.content, /有没有落盘的文件修改/)
+})
+
+test('index 注册 /devflow-review 与 /devflow_commit，并注册三个工具', () => {
+  const tools = []
+  const commands = []
+  const skills = []
+  apply({
+    tools: { register: (tool, options) => tools.push({ tool, options }) },
+    get: name => {
+      if (name === 'commands') return { register: definition => commands.push(definition) }
+      if (name === 'skills') return { register: skill => skills.push(skill) }
+      return undefined
+    },
+  }, {})
+  assert.ok(tools.some(entry => entry.tool.name === 'impact_analyze'))
+  assert.ok(tools.some(entry => entry.tool.name === 'devflow_commit'))
+  assert.ok(tools.some(entry => entry.tool.name === 'devflow_team'))
+  assert.equal(commands.length, 2)
+  assert.ok(commands.some(command => command.name === 'devflow-review'))
+  const commit = commands.find(command => command.name === 'devflow_commit')
+  assert.ok(commit)
+  assert.match(commit.input.hint, /需求开发/)
+  assert.deepEqual(skills.map(skill => skill.name).sort(), ['devflow-review', 'devflow-team'])
+  assert.ok(skills.every(skill => skill.source === 'runtime'))
+})
+
+test('devflow_commit 与 devflow_team 带 when 门控，impact_analyze 不门控', () => {
+  const tools = new Map()
+  apply({
+    tools: { register: (tool, options) => tools.set(tool.name, options) },
+    get: () => undefined,
+  }, {})
+  assert.equal(typeof tools.get('devflow_commit')?.when, 'function')
+  assert.equal(typeof tools.get('devflow_team')?.when, 'function')
+  assert.equal(tools.get('impact_analyze')?.when, undefined)
+})
+
+test('门控在没有 agentPresets 服务时放行（fail-open）', () => {
+  const tools = new Map()
+  apply({
+    tools: { register: (tool, options) => tools.set(tool.name, options) },
+    get: () => undefined,
+  }, {})
+  const gate = tools.get('devflow_commit').when
+  assert.equal(gate({ agent: { session: { id: 's1' } } }), true)
+  assert.equal(gate({ agent: undefined }), true)
+})
+
+test('门控按会话预设隐藏 devflow_commit', () => {
+  const tools = new Map()
+  const selected = new Map([
+    ['orchestrator', 'liangshen'],
+    ['developer', 'devflow-developer'],
+    ['reviewer', 'devflow-reviewer'],
+    ['plain', 'standard'],
+    ['legacy', null],
+  ])
+  apply({
+    tools: { register: (tool, options) => tools.set(tool.name, options) },
+    get: name => name === 'agentPresets'
+      ? { presetForSession: session => selected.get(session.id) }
+      : undefined,
+  }, {})
+  const gate = tools.get('devflow_commit').when
+  assert.equal(gate({ agent: { session: { id: 'orchestrator' } } }), true)
+  assert.equal(gate({ agent: { session: { id: 'developer' } } }), false)
+  assert.equal(gate({ agent: { session: { id: 'reviewer' } } }), false)
+  assert.equal(gate({ agent: { session: { id: 'plain' } } }), true)
+  assert.equal(gate({ agent: { session: { id: 'legacy' } } }), true)
+  // 角色子 agent 不能再起一套卡树
+  const teamGate = tools.get('devflow_team').when
+  assert.equal(teamGate({ agent: { session: { id: 'orchestrator' } } }), true)
+  assert.equal(teamGate({ agent: { session: { id: 'developer' } } }), false)
+  assert.equal(teamGate({ agent: { session: { id: 'reviewer' } } }), false)
+  assert.equal(teamGate({ agent: { session: { id: 'plain' } } }), true)
+})
+
+test('门控在查预设抛错时放行（fail-open）', () => {
+  const tools = new Map()
+  apply({
+    tools: { register: (tool, options) => tools.set(tool.name, options) },
+    get: name => name === 'agentPresets'
+      ? { presetForSession: () => { throw new Error('boom') } }
+      : undefined,
+  }, {})
+  const gate = tools.get('devflow_commit').when
+  assert.equal(gate({ agent: { session: { id: 's1' } } }), true)
+})

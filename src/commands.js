@@ -1,0 +1,91 @@
+import { COMMIT_ID_PATTERN, COMMIT_TYPE_ALIASES, normalizeCommitType } from './changes/commit.js'
+
+const TYPE_LABELS = { feature: '需求开发', change: '需求修改', bugfix: '缺陷修复' }
+
+const USAGE = '用法：/devflow_commit 需求开发BASE3.2.1、/devflow_commit 需求变更 BASE3.1.1 或 /devflow_commit feature BASE3.2.1 [摘要]'
+
+const TYPE_PATTERN = Object.keys(COMMIT_TYPE_ALIASES)
+  .sort((a, b) => b.length - a.length)
+  .map(value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  .join('|')
+const TYPE_RE = new RegExp(`^(${TYPE_PATTERN})\\s*[:：]?\\s*(.*)$`, 'i')
+
+/** Parse `/devflow_commit <type> <id> [summary hint]`. */
+export function parseCommitInvocation(raw) {
+  let input = String(raw ?? '').trim()
+  input = input.replace(/^\/?devflow[_-]commit\b/i, '').trim()
+  if (!input) return { error: USAGE }
+
+  const match = input.match(TYPE_RE)
+  if (!match) return { error: `无法识别提交类型。${USAGE}` }
+
+  const type = normalizeCommitType(match[1])
+  const rest = String(match[2] ?? '').trim().replace(/^#+/, '')
+  if (!rest) return { error: `缺少需求编号。${USAGE}` }
+
+  const [id, ...restTokens] = rest.split(/\s+/)
+  if (!COMMIT_ID_PATTERN.test(id)) {
+    return { error: `需求编号不合法：${id}（示例：BASE3.2.1）。${USAGE}` }
+  }
+  return { type, id, summaryHint: restTokens.join(' ').trim() }
+}
+
+export function createCommitCommandHandler() {
+  return async function handler(invocation) {
+    if (invocation.signal?.aborted) return { kind: 'error', text: 'DevFlow: 命令已取消' }
+    const parsed = parseCommitInvocation(invocation.rawInput)
+    if (parsed.error) return { kind: 'error', text: parsed.error }
+
+    const { type, id, summaryHint } = parsed
+    const prompt = [
+      '用户通过 /devflow_commit 发起提交。',
+      `- 类型：${type}（${TYPE_LABELS[type]}）`,
+      `- 需求编号：${id}`,
+      summaryHint ? `- 用户摘要提示：${summaryHint}` : '- 用户摘要提示：未提供',
+      '',
+      '请执行：',
+      '1. 阅读当前 Git 变更，用 1~2 句简明中文总结改了什么（≤40 字，不要罗列全部文件）。',
+      `2. 调用 devflow_commit({ type: '${type}', id: '${id}', summary: '<你的总结>' })；有用户提示时优先采用。`,
+      '3. 工具会弹出【是】【否】确认，必须由用户选择，不要传 confirmed:true。',
+      '4. 把提交信息、sha、拉取/冲突状态汇报给用户。',
+    ].join('\n')
+
+    try {
+      invocation.agent.steer({
+        role: 'user',
+        content: [{ type: 'text', text: prompt }],
+        source: { kind: 'user' },
+      })
+    } catch (error) {
+      return { kind: 'error', text: `DevFlow: 无法启动 Agent：${error?.message ?? error}` }
+    }
+    return { kind: 'success', text: `已请求 Agent 总结变更并提交：${type}#${id}` }
+  }
+}
+
+export function createReviewCommandHandler() {
+  return async function handler(invocation) {
+    if (invocation.signal?.aborted) return { kind: 'error', text: 'DevFlow: 命令已取消' }
+    const raw = String(invocation.rawInput ?? '').replace(/^\/?devflow-review\b/i, '').trim()
+    const prompt = [
+      '用户通过 /devflow-review 发起影响分析。',
+      raw ? `用户补充：${raw}` : '',
+      '前置检查：impact_analyze 只对**已变更**的代码有意义。先确认工作区确实有未提交改动（例如 git status）；没有改动就直接说明「当前没有可分析的变更」，不要为了走流程硬跑。',
+      '确认有改动后，调用 impact_analyze 分析当前 Git 工作区变更，汇报：风险、主要影响文件、必须跑的测试、按需生成的测试点（最多 8 条）、不确定项；不要生成完整报告。',
+      '测试点必须逐条按固定模板输出：标题行、前置：、步骤：、预期：，内容相对标题缩进 4 空格，每个标签各占一行且标签前留空行，多条之间用 --- 分隔；不要压成一行或改写格式。',
+      '如果返回 noChanges=true，说明没有变更可分析：如实告诉用户，不要编造影响面或测试点。',
+      '如果返回 sandboxBlocked=true，说明 Git 被沙箱拦截；此时应提示用户手动传 paths 或切换完全权限，不要假装分析成功。',
+    ].filter(Boolean).join('\n')
+
+    try {
+      invocation.agent.steer({
+        role: 'user',
+        content: [{ type: 'text', text: prompt }],
+        source: { kind: 'user' },
+      })
+    } catch (error) {
+      return { kind: 'error', text: `DevFlow: 无法启动 Agent：${error?.message ?? error}` }
+    }
+    return { kind: 'success', text: '已请求 Agent 分析当前变更。' }
+  }
+}

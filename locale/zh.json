@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DevFlow",
+    "description": "分析未提交的 Git 改动并生成带证据的测试点（Vue 2/3）；支持规范提交。用法：/devflow-review 分析影响；/devflow_commit feature|change|bugfix <编号> [摘要] 提交（会二次确认）；也可直接说“看影响面”。workspace-write 下 Git 子进程可能被沙箱拦截，可手动传 paths 或临时切完全权限。"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DevFlow",
+    "description": "Analyze uncommitted Git changes and generate evidence-backed test points (Vue 2/3); conventional commits supported. Usage: /devflow-review to analyze; /devflow_commit feature|change|bugfix <id> [summary] to commit (with confirmation); or just ask to review the impact. Under workspace-write, Git subprocesses may be sandbox-blocked; pass paths manually or switch to full access temporarily."
+  }
+}
