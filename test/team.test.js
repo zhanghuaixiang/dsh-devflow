@@ -289,6 +289,46 @@ test('根卡 prompt 声明的阶段数与实际建卡数一致', async () => {
   assert.ok(!prompt.includes('devflow-reviewer'))
 })
 
+test('tester 子卡 prompt 带合并轻量审核产出（P2/P3 兼任审核）', async () => {
+  const board = fakeBoard()
+  await toolFor(board).execute({ requirement: '加导出', pipeline: 'P2' }, exec)
+  const testerCard = board.calls.filter(call => call.action.kind === 'create')
+    .map(call => call.action.input)
+    .find(input => input.mode === 'devflow-tester')
+  assert.match(testerCard.prompt, /轻量 diff 审核/)
+  assert.match(testerCard.prompt, /文件路径:行号 — \[严重度\] 问题 — 建议/)
+  assert.match(testerCard.prompt, /不要自己动手修/)
+})
+
+test('P2 根卡退回门禁读 tester 的两段产出（合并审核）', async () => {
+  const board = fakeBoard()
+  await toolFor(board).execute({ requirement: '加导出', pipeline: 'P2' }, exec)
+  const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
+  assert.match(prompt, /「测试结果 \+ 轻量审核问题清单」/)
+  assert.match(prompt, /测试失败\*\*或\*\*审核结论为「需修改」/)
+  // 合并审核模式不应要求并行派发（没有独立 reviewer）
+  assert.doesNotMatch(prompt, /同时派发/)
+})
+
+test('P4 根卡退回门禁仍指独立 reviewer', async () => {
+  const board = fakeBoard()
+  await toolFor(board).execute(args({ requirement: '加导出', pipeline: 'P4' }), exec)
+  const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
+  assert.match(prompt, /审核结论「需修改」或测试失败/)
+  // 独立审核模式下不出现「两段产出」的合并措辞
+  assert.doesNotMatch(prompt, /「测试结果 \+ 轻量审核问题清单」/)
+})
+
+test('P3 子卡不包含 reviewer 角色（独立审核只存在于 P4）', async () => {
+  const board = fakeBoard()
+  await toolFor(board).execute({ requirement: '加导出', pipeline: 'P3' }, exec)
+  const modes = board.calls.filter(call => call.action.kind === 'create')
+    .map(call => call.action.input.mode)
+    .filter(Boolean)
+  assert.ok(!modes.includes('devflow-reviewer'))
+  assert.deepEqual(modes, ['devflow-analyst', 'devflow-developer', 'devflow-tester'])
+})
+
 test('根卡收尾指令把 impact_analyze 限定为「确实改过代码」', async () => {
   const board = fakeBoard()
   await toolFor(board).execute(args({ requirement: '加导出', pipeline: 'P2' }), exec)
@@ -297,6 +337,64 @@ test('根卡收尾指令把 impact_analyze 限定为「确实改过代码」', a
   assert.match(prompt, /不要调用 impact_analyze/)
   // 不能出现「最后无条件用 impact_analyze 汇总」这种话
   assert.doesNotMatch(prompt, /最后按 devflow-review 的精简格式汇报影响范围/)
+})
+
+test('根卡派发指令要求上一阶段结论强制传递，且与 notes 重复时去重', async () => {
+  const board = fakeBoard()
+  await toolFor(board).execute({ requirement: '加导出', pipeline: 'P3' }, exec)
+  const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
+  assert.match(prompt, /上一阶段的结论必须原样拼进/)
+  assert.match(prompt, /无上游结论/)
+  assert.match(prompt, /重复时只保留最新一份/)
+})
+
+test('根卡派发指令要求每阶段向用户实时播报进度', async () => {
+  const board = fakeBoard()
+  await toolFor(board).execute({ requirement: '加导出', pipeline: 'P2' }, exec)
+  const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
+  assert.match(prompt, /播报进度|向用户播报/)
+  assert.match(prompt, /不能全程静默/)
+})
+
+test('根卡派发指令限制返工轮数（有开发+验证阶段的档位）', async () => {
+  for (const pipeline of ['P3', 'P4']) {
+    const board = fakeBoard()
+    await toolFor(board).execute(args({ requirement: '加导出', pipeline }), exec)
+    const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
+    assert.match(prompt, /最多返工 1 轮/, `${pipeline} 应带返工上限`)
+    assert.match(prompt, /第 2 轮仍不通过就停下/, `${pipeline} 应带停止条件`)
+  }
+  // P2 也有开发与测试（tester 属于验证角色），同样带返工上限
+  const board = fakeBoard()
+  await toolFor(board).execute({ requirement: '加导出', pipeline: 'P2' }, exec)
+  const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
+  assert.match(prompt, /最多返工 1 轮/)
+})
+
+test('P4 根卡派发指令要求审核与测试并行派发', async () => {
+  const board = fakeBoard()
+  await toolFor(board).execute(args({ requirement: '加导出', pipeline: 'P4' }), exec)
+  const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
+  assert.match(prompt, /同时派发/)
+  assert.match(prompt, /并行只约束派发/)
+  assert.match(prompt, /每段结果出来就立刻回填/)
+})
+
+test('P2 根卡不出现并行派发指令（没有审核段）', async () => {
+  const board = fakeBoard()
+  await toolFor(board).execute({ requirement: '加导出', pipeline: 'P2' }, exec)
+  const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
+  assert.doesNotMatch(prompt, /同时派发/)
+})
+
+test('默认档是 P2：省略 pipeline 时不允许了', async () => {
+  // 缺省直接拒绝（missing-pipeline）是有意设计；这里验证的是显式空串等
+  // 边界值落到 P2，而不是 P3/P4。
+  assert.equal(DEFAULT_PIPELINE, 'P2')
+  assert.equal(resolvePipeline('p2').name, 'P2')
+  assert.deepEqual(rolesForPipeline('P2').map(role => role.preset), [
+    'devflow-developer', 'devflow-tester',
+  ])
 })
 
 test('P1 只分析的根卡同样不要求跑影响分析', async () => {

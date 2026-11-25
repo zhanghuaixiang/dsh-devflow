@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createCommitCommandHandler, createReviewCommandHandler, parseCommitInvocation } from '../src/commands.js'
+import { createCommitCommandHandler, createReviewCommandHandler, createTeamCommandHandler, parseCommitInvocation, parseTeamInvocation } from '../src/commands.js'
 import { formatCommitMessage } from '../src/changes/commit.js'
 import { apply } from '../index.js'
 
@@ -143,8 +143,9 @@ test('index 注册 /devflow-review 与 /devflow_commit，并注册三个工具',
   assert.ok(tools.some(entry => entry.tool.name === 'impact_analyze'))
   assert.ok(tools.some(entry => entry.tool.name === 'devflow_commit'))
   assert.ok(tools.some(entry => entry.tool.name === 'devflow_team'))
-  assert.equal(commands.length, 2)
+  assert.equal(commands.length, 3)
   assert.ok(commands.some(command => command.name === 'devflow-review'))
+  assert.ok(commands.some(command => command.name === 'devflow-team'))
   const commit = commands.find(command => command.name === 'devflow_commit')
   assert.ok(commit)
   assert.match(commit.input.hint, /需求开发/)
@@ -213,4 +214,67 @@ test('门控在查预设抛错时放行（fail-open）', () => {
   }, {})
   const gate = tools.get('devflow_commit').when
   assert.equal(gate({ agent: { session: { id: 's1' } } }), true)
+})
+
+test('解析 /devflow-team：裸需求、显式档位与错误输入', () => {
+  assert.deepEqual(parseTeamInvocation('加登录页'), { requirement: '加登录页' })
+  assert.deepEqual(parseTeamInvocation('P2 加登录页'), { pipeline: 'P2', requirement: '加登录页' })
+  assert.deepEqual(parseTeamInvocation('/devflow-team p2 加登录页'), { pipeline: 'P2', requirement: '加登录页' })
+  assert.match(parseTeamInvocation('').error, /用法/)
+  assert.match(parseTeamInvocation('P2').error, /缺少需求原文/)
+})
+
+test('team handler 注入判档与建卡提示', async () => {
+  const messages = []
+  const result = await createTeamCommandHandler()({
+    rawInput: 'P2 加登录页',
+    agent: { steer: message => messages.push(message) },
+  })
+  assert.equal(result.kind, 'success')
+  const text = messages[0].content[0].text
+  assert.match(text, /加登录页/)
+  assert.match(text, /P2/)
+})
+
+test('team handler 未带档位时要求先判档', async () => {
+  const messages = []
+  await createTeamCommandHandler()({
+    rawInput: '加登录页',
+    agent: { steer: message => messages.push(message) },
+  })
+  const text = messages[0].content[0].text
+  assert.match(text, /判档/)
+})
+
+test('team handler 空输入时不启动 Agent', async () => {
+  let called = false
+  const result = await createTeamCommandHandler()({
+    rawInput: '',
+    agent: { steer: () => { called = true } },
+  })
+  assert.equal(result.kind, 'error')
+  assert.equal(called, false)
+})
+
+test('devflow-team skill 的 whenToUse 限定为「用户显式发起」', () => {
+  const skills = []
+  apply({ tools: { register: () => {} }, get: name => (name === 'skills' ? { register: skill => skills.push(skill) } : undefined) }, {})
+  const team = skills.find(skill => skill.name === 'devflow-team')
+  assert.ok(team)
+  assert.match(team.whenToUse, /显式发起/)
+  assert.match(team.content, /用户直接给需求 ≠ 要建卡/)
+  assert.match(team.content, /\/devflow-team/)
+})
+
+test('系统提示写明多 agent 协作只由 /devflow-team 触发', () => {
+  // PROMPT_TEXT is not exported; assert through the tool description, which
+  // carries the same trigger rule.
+  const tools = new Map()
+  const skills = []
+  apply({
+    tools: { register: (tool, options) => tools.set(tool.name, { tool, options }) },
+    get: name => (name === 'skills' ? { register: skill => skills.push(skill) } : undefined),
+  }, {})
+  assert.match(tools.get('devflow_team').tool.description, /只在用户显式发起/)
+  assert.match(tools.get('devflow_team').tool.description, /\/devflow-team/)
 })

@@ -45,8 +45,8 @@ const STARTED_MARK = 'started'
  *
  * The board entry cannot judge scope: it fires on the Run press, before any
  * model has read the requirement. So the person declares the depth with a tag,
- * and the tree matches it. The `DevFlow` tag alone means `DEFAULT_PIPELINE` —
- * the standard three-stage loop, not the four-stage one.
+ * and the tree matches it. The `DevFlow` tag alone means `DEFAULT_PIPELINE`
+ * (P2: develop + test, the cheap end-to-end loop).
  */
 function pipelineOf(task) {
   const tags = Array.isArray(task?.tags) ? task.tags : []

@@ -63,6 +63,55 @@ export function createCommitCommandHandler() {
   }
 }
 
+const TEAM_USAGE = '用法：/devflow-team <需求原文>，或 /devflow-team P2 <需求原文>（显式指定流水线档位）'
+
+/** Parse `/devflow-team [P0-P4] <requirement…>`. */
+export function parseTeamInvocation(raw) {
+  const input = String(raw ?? '').trim().replace(/^\/?devflow[_-]team\b/i, '').trim()
+  if (!input) return { error: TEAM_USAGE }
+  const match = input.match(/^(P[0-4])\s+(.+)$/i)
+  if (match) return { pipeline: match[1].toUpperCase(), requirement: match[2].trim() }
+  const bare = input.match(/^P([0-4])$/i)
+  if (bare) return { error: `${TEAM_USAGE}。只给了档位 P${bare[1]}，缺少需求原文。` }
+  return { requirement: input }
+}
+
+export function createTeamCommandHandler() {
+  return async function handler(invocation) {
+    if (invocation.signal?.aborted) return { kind: 'error', text: 'DevFlow: 命令已取消' }
+    const parsed = parseTeamInvocation(invocation.rawInput)
+    if (parsed.error) return { kind: 'error', text: parsed.error }
+
+    const requirement = parsed.requirement
+    const prompt = [
+      '用户通过 /devflow-team 显式发起多 agent 协作。',
+      `- 需求原文：${requirement}`,
+      parsed.pipeline
+        ? `- 用户指定流水线：${parsed.pipeline}`
+        : '- 用户未指定流水线：先加载 devflow-team skill 判档（P0/P1/P2/P3/P4，默认 P2 改+验），选档时把「选了什么、为什么」一句话告诉用户。',
+      '',
+      '请执行：',
+      '1. 按 devflow-team skill 的口径判档（用户已指定档位时跳过）。',
+      `2. 调用 devflow_team({ requirement: '${requirement.replace(/'/g, "\\'")}', pipeline: '<档位>' })。`,
+      '3. P0 直做不建子卡：直接在本会话完成需求，不要派发 subagent。',
+      '4. started: true 后不要在本会话再派发子卡角色，根卡会话里会派发；ok: false 时如实转述 message 并给出手工替代方案。',
+    ].filter(line => line !== '').join('\n')
+
+    try {
+      invocation.agent.steer({
+        role: 'user',
+        content: [{ type: 'text', text: prompt }],
+        source: { kind: 'user' },
+      })
+    } catch (error) {
+      return { kind: 'error', text: `DevFlow: 无法启动 Agent：${error?.message ?? error}` }
+    }
+    return { kind: 'success', text: parsed.pipeline
+      ? `已请求 Agent 按 ${parsed.pipeline} 流水线建卡协作。`
+      : '已请求 Agent 判档并建卡协作。' }
+  }
+}
+
 export function createReviewCommandHandler() {
   return async function handler(invocation) {
     if (invocation.signal?.aborted) return { kind: 'error', text: 'DevFlow: 命令已取消' }

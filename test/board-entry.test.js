@@ -118,9 +118,9 @@ test('接管后按默认档建出子卡并把根卡交回看板启动', async ()
   await new Promise(resolve => setTimeout(resolve, 0))
 
   const creates = board.calls.filter(call => call.action.kind === 'create')
-  // `DevFlow` 标签不带档位时走默认档（P3 标准：分析 → 开发 → 测试）
+  // `DevFlow` 标签不带档位时走默认档（P2 改+验：开发 → 测试）
   assert.equal(creates.length, rolesForPipeline(DEFAULT_PIPELINE).length)
-  assert.equal(creates.length, 3)
+  assert.equal(creates.length, 2)
   assert.deepEqual(
     creates.map(call => call.action.input.mode),
     rolesForPipeline(DEFAULT_PIPELINE).map(role => role.preset),

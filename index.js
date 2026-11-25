@@ -1,5 +1,5 @@
 import { createCommitTool, createImpactTool } from './src/tool.js'
-import { createCommitCommandHandler, createReviewCommandHandler } from './src/commands.js'
+import { createCommitCommandHandler, createReviewCommandHandler, createTeamCommandHandler } from './src/commands.js'
 import { createTeamEntryTool } from './src/team.js'
 import { createBoardEntryExtension } from './src/board-entry.js'
 import { resolveConfig } from './src/config.js'
@@ -31,13 +31,12 @@ const PROMPT_TEXT = [
   '用户发送 /devflow-review 时，先确认工作区确有未提交代码改动，再调用 impact_analyze 并按精简格式汇报；若无改动，直接说明没有可分析对象，不要硬跑。',
   '用户发送 /devflow_commit ... 时，按命令注入的提示先总结变更，再调用 devflow_commit；仍需用户确认【是】【否】。',
   'devflow_commit 返回冲突时，rebase 现场会保留；由你解决冲突（编辑 → git add → git rebase --continue），并把提交信息与处理状态如实告诉用户。',
-  '用户发布一条新需求时，先判断它属于哪一档流水线，再调 devflow_team 并把 pipeline 传进去——不要一律用 P4，那会无条件开五个会话。',
-  '判定口径：P0 单文件小修/明确 bug/目标文件已定 → 不建卡，你在本会话做完；P1 只要结论或影响面、不改代码 → 只建分析；P2 ≤3 个文件且改动明确、有测试 → 开发+测试；P3 多文件但不动架构与契约 → 分析+开发+测试；P4 跨模块、改接口契约、高风险 → 四段全上。',
-  '判定前先花 3-5 步 grep/glob 摸清涉及几个文件。这一步用不到 impact_analyze：它面向已变更文件，开工前没有变更可算，只在判档需要前瞻影响面且判据已落地时才用 targets 试一次。拿不准时选低一档：之后还能加卡，选高了已经付过钱。',
-  '选中哪一档要一句话告诉用户（例如「按 P2 改+验走：只开开发与测试两个阶段」），让用户有机会纠正。',
+  '多 agent 协作（devflow_team 建卡）只在用户显式发送 /devflow-team 指令时触发；不要因为用户给了需求就自动建卡。',
+  '用户直接给需求而没发 /devflow-team 时，你在本会话直接完成；单文件小改更是如此。发现改动量很大需要协作时，可以问一句「要不要用 /devflow-team 走多 agent 协作」，由用户决定。',
+  '用户发送 /devflow-team 时：先按 devflow-team skill 判档（指令可带 P0-P4 显式指定，省略时默认 P2 改+验），再调 devflow_team；P0 直做不建子卡。',
   'devflow_team 返回 started: true 后，本会话不要自己再派发子卡里的角色——根卡会话里会派发；只在用户追问时用 task_board_get 查看进度。',
   'devflow_team 返回 P0 直做（reason: direct）时，不建子卡也不要派发 subagent，直接在本会话完成需求。',
-  'devflow_team 返回 ok: false 时，把 message 如实转述给用户，并给出手工替代方案（切换预设到 DevFlow 主控后由主控用 subagent 分派）。',
+  'devflow_team 返回 ok: false 时，把 message 如实转述给用户，并给出手工替代方案（切换预设到 DevFlow 主控后由主控用 subagent 分派）。',,
 ].join('\n')
 
 // Deliberately a skill, not a global prompt section: `apply()` runs in the Host
@@ -47,21 +46,37 @@ const PROMPT_TEXT = [
 // per-stage handoff contracts live here and are loaded on demand.
 const TEAM_SKILL_CONTENT = `# DevFlow 团队编排手册
 
+## 触发条件：只有用户显式要求才走多 agent 协作
+
+**用户直接给需求 ≠ 要建卡。** 多 agent 协作（\`devflow_team\` 建卡 + 多个冷启动会话）只在以下情况触发：
+
+- 用户发送了 \`/devflow-team\` 指令（可以带 P0-P4 显式档位）；
+- 用户明确说「用多 agent / 走团队协作 / 建卡」这类字眼。
+
+其余情况一律本会话直接做：单文件小修直接改；多文件需求也先自己做完，改完可以问一句
+「要不要用 /devflow-team 走多 agent 协作」，由用户决定。**不要因为需求大就自动建卡**——
+实测一次完整四角色流程约 202 万未命中输入 + 790 万缓存读 + 23 万输出（154 步、5 个会话），
+折算约 374 万加权 token；单会话做同一件事约 110–150 万。
+
+用户确实通过 /devflow-team 发起协作后，才进入下面的判档与建卡流程。
+
 ## 先判断：这条需求需要几个阶段
 
-**不要无条件开四段。** 实测一次完整四角色流程约 202 万未命中输入 + 790 万缓存读 + 23 万输出
-（154 步、5 个会话），折算约 374 万加权 token；单会话做同一件事约 110–150 万。
-成本几乎全在「多开几个冷启动会话」——每多一段就重付一次系统提示、工具清单和需求原文。
+**不要无条件开四段。** 成本几乎全在「多开几个冷启动会话」——每多一段就重付一次系统提示、工具清单和需求原文。
 
-所以开工前先判档，把档位传给 \`devflow_team({ pipeline })\`：
+所以建卡前先判档，把档位传给 \`devflow_team({ pipeline })\`：
 
 | 档位 | 何时用 | 建几张卡 | 会话数 |
 |---|---|---|---|
 | \`P0\` 直做 | 单文件小修、明确的 bug、目标文件已确定 | 0 | 1（你自己） |
 | \`P1\` 只分析 | 只要结论/影响面/评估，不要求改代码 | 1（分析） | 2 |
-| \`P2\` 改+验 | ≤3 个文件、改动明确、有可跑的测试 | 2（开发、测试） | 3 |
-| \`P3\` 标准 | 多文件但不动架构与契约 | 3（分析、开发、测试） | 4 |
+| \`P2\` 改+验（默认） | ≤3 个文件、改动明确、有可跑的测试 | 2（开发、测试） | 3 |
+| \`P3\` 标准 | 多文件、需要专门的分析阶段、不动架构与契约 | 3（分析、开发、测试） | 4 |
 | \`P4\` 全量 | 跨模块、改接口/契约、高风险 | 4（全上） | 5 |
+
+\`P2\` 是默认档的理由：analyst 的产出（受影响文件定位）与你判档时 grep/glob 摸过的内容高度重叠，
+把那几步的结论用 \`notes\` 传下去就能省掉整个 analyst 冷启动会话；普通多文件需求从 P2 起步，
+推进中发现确实需要专门分析时再用 P3/P4 补卡。
 
 判定三步，都在你自己的会话里做，几乎不额外花钱：
 
@@ -84,9 +99,10 @@ const TEAM_SKILL_CONTENT = `# DevFlow 团队编排手册
 
 ## 三种入口
 
-**A. 一次建卡开工（推荐，全程在看板上可见）**
+**A. /devflow-team 指令（用户显式发起，推荐，全程在看板上可见）**
 
-用户给出新需求时，调用 \`devflow_team({ requirement: '<需求原文>', pipeline: 'P2' })\`。它做四件事：
+用户发送 \`/devflow-team <需求原文>\`（或 \`/devflow-team P2 <需求原文>\` 显式指定档位）时，
+先判档（指令带了档位就跳过判档），再调用 \`devflow_team({ requirement: '<需求原文>', pipeline: 'P2' })\`。它做四件事：
 
 1. 在看板建一张根卡（标题取需求第一行，可用 \`title\` 覆盖）；
 2. 按档位建对应数量的子卡（P1 = 1 张、P2 = 2 张、P3 = 3 张、P4 = 4 张），\`parentId\` 指向根卡，
@@ -95,7 +111,8 @@ const TEAM_SKILL_CONTENT = `# DevFlow 团队编排手册
 4. 根卡会话里由你（主控）读子卡、用 \`subagent\` 逐个派发。
 
 \`pipeline\` 是必填的：漏传会直接报 \`missing-pipeline\`，不会替你默认成四段。
-用户不需要先切换预设，也不需要自己建卡。
+用户不需要先切换预设，也不需要自己建卡。除了 A 入口（用户显式指令）与 A2 入口（用户自己点 Run），
+你没有第三个建卡理由：用户只给需求、没发指令时，本会话直接做完。
 
 **A2. 看板一键展开（用户自己点 Run）**
 
@@ -103,7 +120,7 @@ const TEAM_SKILL_CONTENT = `# DevFlow 团队编排手册
 插件会拦下这次启动，按标签上的档位建出对应数量的角色子卡，再把根卡交回看板启动（看板因此强制 \`liangshen\`），
 于是你作为主控被唤起时，子卡已经在等着你派发了。
 
-档位用标签声明：只打 \`DevFlow\` 走默认的 \`P3\`（分析+开发+测试，3 张）；再加 \`P1\`/\`P2\`/\`P3\`/\`P4\` 标签即选对应档；
+档位用标签声明：只打 \`DevFlow\` 走默认的 \`P2\`（开发+测试，2 张）；再加 \`P1\`/\`P2\`/\`P3\`/\`P4\` 标签即选对应档；
 打 \`P0\` 则不拦截，按普通卡直接跑。看板入口是在点 Run 那一刻触发的，**那时还没有任何模型思考**，
 所以它无法替你判断档位——判断只能由用户用标签做，或由你在会话里用 \`devflow_team\` 做。
 
@@ -135,15 +152,22 @@ subagent(
 | \`liangshen\` | 主控（你自己，看板强制使用的预设 id） | 读写、执行命令、分派、impact_analyze、devflow_team、devflow_commit | —— |
 | \`devflow-analyst\` | 需求分析 | 读文件、搜索、向用户提问 | 写文件、执行命令 |
 | \`devflow-developer\` | 代码开发 | 读写、执行命令、跑构建 | 分派子 agent、提交 git |
-| \`devflow-reviewer\` | 代码审核 | 读文件、搜索 | 写文件、执行命令 |
-| \`devflow-tester\` | 代码测试 | 读文件、执行命令跑测试 | 写文件、改源码 |
+| \`devflow-reviewer\` | 代码审核（仅 P4） | 读文件、搜索 | 写文件、执行命令 |
+| \`devflow-tester\` | 代码测试（P2/P3 兼任轻量审核） | 读文件、执行命令跑测试 | 写文件、改源码 |
 
 边界由 preset 挂载的工具决定，不是沙箱。不要指望子 agent 有别的能力。
 \`devflow_team\` 与 \`devflow_commit\` 在四个角色里都被隐藏，防止子 agent 再起一套卡树或绕过确认提交。
 
 ## 派发顺序与回填
 
-按依赖顺序推进，一次只推进一个阶段：需求分析 → 代码开发 → 代码审核 → 代码测试。
+按依赖顺序推进：需求分析 → 代码开发 → 验证。P4 的验证段是审核 ∥ 测试（并行派发）；P2/P3 的验证段只有测试。
+
+- **进度实时播报**：每个阶段派发前用一句话告知用户（例如「正在派发开发阶段 →」），子 agent 完成后立刻播报该阶段结论要点。用户要随时知道推进到哪一步，不能全程静默直到收尾。
+- **结论必须传递**：派发每一段时，把上一阶段的结论**原样拼进**子 agent 的 prompt（子卡内容之后接上结论文本）。缺结论的派发等于让下一段从零重摸，冷启动重读文件是这套流程里最贵的固定开销。确实没有上游结论时才允许省略，并在派发说明里写明。子卡 prompt 已带建卡时的 \`notes\`，拼接的结论与它重复时只保留最新一份。
+- **独立审核只存在于 P4**：P2/P3 没有审核卡——tester 的产出合并「测试结果 + 轻量审核问题清单」两段（契约变更、调用方遗漏、与仓库模式不一致），由它兼任轻量审核。这是省掉一整个冷启动会话的有意设计；不要在 P2/P3 里额外派发 reviewer。
+- **审核与测试并行**（仅 P4）：reviewer 与 tester 都不改源码、互不依赖，拿到开发结论后**同时派发**，不要串行——wall-clock 上唯一能省掉一整段的地方。并行只约束**派发**：每段结果出来就立刻回填，不必等另一段。
+- **边推进边回填**：每段结束先回填该段结论再派发下一段，不要攒到最后。
+- **返工最多 1 轮**：退回门禁按档位取——P2/P3 看 tester 的两段产出（测试失败**或**审核「需修改」都退回 developer），P4 看独立 reviewer 的结论。退回后同一阶段最多返工 1 轮；第 2 轮仍不通过就停下向用户汇报，不要继续循环——每轮返工都是两个全新的冷启动会话。
 
 每张子卡都要回填结论，否则看板上它会一直停在运行中：
 
@@ -180,13 +204,16 @@ task_board_manage({
 改动的文件路径、改了什么、验证命令与结果、未做的部分及原因。
 审核阶段需要这些路径，务必保留。
 
-### 3. devflow-reviewer 产出
+### 3. devflow-reviewer 产出（仅 P4）
 每条问题一行 \`文件路径:行号 — [严重度] 问题 — 建议\`，最后给出"通过 / 需修改"。
 "需修改"时，把必须修的条目作为新 prompt 退回 developer。
 
-### 4. devflow-tester 产出
-真实执行结果：通过/失败数量、失败原因、覆盖面（正向 + 边界）、无法自动化项的手工复现步骤。
-失败时退回 developer，并说明是断言不符还是环境问题。
+### 4. devflow-tester 产出（P2/P3 兼任轻量审核）
+两段：
+1. 测试结果：真实执行结果——通过/失败数量、失败原因、覆盖面（正向 + 边界）、无法自动化项的手工复现步骤。
+2. 轻量审核问题清单（有才写）：每条一行 \`文件路径:行号 — [严重度] 问题 — 建议\`，严重度只用 [阻断]/[重要]/[建议]，最后给「通过 / 需修改」；只看本次改动文件与直接调用方，不另开探索。审核只看不改，发现必须修的问题就列出来，不要自己动手修。
+
+测试失败**或**审核「需修改」时都退回 developer，并说明是断言不符还是环境问题。
 
 ## 收尾
 
@@ -424,6 +451,12 @@ export function apply(ctx, config = {}) {
 
   const commands = ctx.get('commands')
   commands?.register?.({
+    name: 'devflow-team',
+    description: '显式发起多 agent 协作：判档、建卡、按流水线分派角色。/devflow-team [P0-P4] <需求原文>',
+    input: { hint: '[P0-P4] <需求原文>' },
+    handler: createTeamCommandHandler(),
+  })
+  commands?.register?.({
     name: 'devflow-review',
     description: '分析当前变更的影响范围与测试点：/devflow-review',
     input: { hint: '[文件或说明]' },
@@ -454,7 +487,7 @@ export function apply(ctx, config = {}) {
   ctx.get('skills')?.register?.({
     name: 'devflow-team',
     description: 'DevFlow 团队编排：先按需求判档（P0 直做/P1 只分析/P2 改+验/P3 标准/P4 全量），再分派角色，并定义各阶段交接契约。',
-    whenToUse: '在 DevFlow 主控预设（liangshen）里发布新需求、判断该开几个阶段、或准备通过 subagent 的 agent_preset 分派角色之前。',
+    whenToUse: '只在用户显式发起多 agent 协作时（发送 /devflow-team 指令，或明确说要用多 agent/建卡）。用户只是给了需求而没显式发起时不要加载，直接在本会话完成需求。',
     content: TEAM_SKILL_CONTENT,
     source: 'runtime',
     invocation: { modelInvocable: true, userInvocable: true },

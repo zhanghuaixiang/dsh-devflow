@@ -59,15 +59,16 @@ export const TEAM_ROLES = [
   {
     preset: 'devflow-tester',
     label: '代码测试',
-    mission: '真实执行测试，报告实际发生的通过/失败，而不是"应该没问题"。',
-    budget: '工具调用预算 15 步以内：只跑与该改动直接相关的测试，不要跑整个仓库。',
+    mission: '真实执行测试，报告实际发生的通过/失败，而不是"应该没问题"；测试通过时顺带做一次轻量 diff 审核（契约变更、调用方遗漏、与仓库模式不一致），产出合并为「测试结果 + 审核问题清单」两段。',
+    budget: '工具调用预算 15 步以内：只跑与该改动直接相关的测试，不要跑整个仓库；轻量审核只读本次改动的文件与直接调用方，不另开探索。',
     outputs: [
       '执行的命令与实际结果：通过数量、失败数量、失败原因',
       '覆盖面：正向路径 + 边界条件各覆盖了什么',
       '无法自动化的项：手工复现步骤',
       '失败时说明是断言不符还是环境问题',
+      '轻量审核问题清单（有才写）：每条一行 `文件路径:行号 — [严重度] 问题 — 建议`，严重度只用 [阻断] / [重要] / [建议]；最后一行给「通过」或「需修改」',
     ],
-    bounds: '可以执行命令跑测试；不写文件、不改源码、不提交 git。',
+    bounds: '可以执行命令跑测试；不写文件、不改源码、不提交 git。审核只看不改：发现必须修的问题就列出来，不要自己动手修。',
   },
 ]
 
@@ -94,16 +95,30 @@ export const TEAM_PIPELINES = {
   P0: { label: '直做', stages: [], when: '单文件小修、明确的 bug 修复、目标文件已确定' },
   // Analysis only. Used when the requirement asks for a conclusion, not a change.
   P1: { label: '只分析', stages: ['devflow-analyst'], when: '只要求结论/影响面/评估，不要求改代码' },
-  // The cheap end-to-end loop: implement, then verify in one pass.
-  P2: { label: '改+验', stages: ['devflow-developer', 'devflow-tester'], when: '≤3 个文件、改动明确、有可跑的测试' },
+  // The cheap end-to-end loop: implement, then verify in one pass. This is the
+  // default: the analyst stage mostly repeats the orchestrator's own
+  // pre-dispatch exploration, so ordinary work starts here and upgrades only
+  // when the requirement turns out to need a dedicated analysis stage.
+  P2: { label: '改+验', stages: ['devflow-developer', 'devflow-tester'], when: '≤3 个文件、改动明确、有可跑的测试（默认档）' },
   // The default for ordinary multi-file work.
-  P3: { label: '标准', stages: ['devflow-analyst', 'devflow-developer', 'devflow-tester'], when: '多文件但不动架构与契约' },
-  // Everything, for work that can break other people's code.
+  P3: { label: '标准', stages: ['devflow-analyst', 'devflow-developer', 'devflow-tester'], when: '多文件、需要专门的分析阶段、不动架构与契约' },
+  // Everything, for work that can break other people's code. This is the only
+  // pipeline with a dedicated reviewer: the tester's merged light review covers
+  // ordinary work, but contract-level changes deserve an independent read-only
+  // pass that does not share a session with the test run.
   P4: { label: '全量', stages: ['devflow-analyst', 'devflow-developer', 'devflow-reviewer', 'devflow-tester'], when: '跨模块、改接口/契约、高风险' },
 }
 
-/** The pipeline used when the caller names none. */
-export const DEFAULT_PIPELINE = 'P3'
+/**
+ * The pipeline used when the caller names none.
+ *
+ * P2 rather than P3: the analyst stage re-explores what the orchestrator's own
+ * pre-dispatch `grep`/`glob` pass already found (3-5 steps that can be passed
+ * down as `notes`), and the measured cost of one extra cold session outweighs
+ * the marginal analysis quality on ordinary multi-file work. P3/P4 remain one
+ * explicit call away.
+ */
+export const DEFAULT_PIPELINE = 'P2'
 
 /**
  * Resolve a pipeline name, tolerating lower case and an omitted value.
@@ -248,18 +263,34 @@ function rootPrompt(requirement, subtitle, { pipeline = DEFAULT_PIPELINE, roles 
   // that does not exist invites the orchestrator to dispatch it anyway.
   const hasDeveloper = roles.some(role => role.preset === 'devflow-developer')
   const hasVerifier = roles.some(role => role.preset === 'devflow-reviewer' || role.preset === 'devflow-tester')
+  // Reviewer and tester are both read-only toward the source (tester runs
+  // tests but does not modify it) and do not depend on each other, so on
+  // pipelines that carry both they dispatch concurrently instead of adding a
+  // fourth serial stage to the wall clock.
+  const parallelPair = roles.some(role => role.preset === 'devflow-reviewer') && roles.some(role => role.preset === 'devflow-tester')
+  // Pipelines without a dedicated reviewer (P2/P3) rely on the tester's merged
+  // light review; the rework gate then reads the tester's review verdict, so the
+  // instruction must not name a reviewer stage that does not exist.
+  const mergedReview = hasDeveloper && hasVerifier && !parallelPair
   const steps = [
-    `1. 先用 task_board_get 读取这 ${roles.length} 张子卡，拿到它的 mode 与 prompt。`,
-    '2. 用 subagent 按依赖顺序派发：agent_preset 取子卡的 mode，prompt 取子卡内容并补上上一阶段的结论；一次只推进一个阶段。',
-    hasDeveloper && hasVerifier
-      ? '3. 审核结论是「需修改」或测试失败时，把结论作为新 prompt 退回 devflow-developer，不要跳过。'
+    `1. 分派前先加载 devflow-team skill；再用 task_board_get 读取这 ${roles.length} 张子卡，拿到它的 mode 与 prompt。`,
+    '2. **每个阶段派发前，用一句话向用户播报进度**（例如「正在派发开发阶段 →」）；子 agent 完成后立刻播报该阶段结论要点。用户要随时知道推进到哪一步，不能全程静默直到收尾。',
+    '3. 用 subagent 按依赖顺序派发：agent_preset 取子卡的 mode。**上一阶段的结论必须原样拼进子 agent 的 prompt**；确实无上游结论时才允许省略，并写明「无上游结论」。子卡 prompt 已带建卡时的 notes，拼接的结论与它重复时只保留最新一份。',
+    parallelPair
+      ? '4. 代码审核与代码测试互不依赖：拿到开发结论后**同时派发**这两个子 agent（并行两个 subagent 调用）。并行只约束派发：每段结果出来就立刻回填，不必等另一段。'
       : '',
-    "4. 全部结束后用 task_board_manage({ action: 'record-external-outcome', taskId, result, initiatedBy, summary }) 逐张回填子卡结论，回填要在本次执行结束前做完。",
+    '5. 每段结束先回填该段结论再派发下一段，不要攒到最后。',
+    hasDeveloper && hasVerifier
+      ? (mergedReview
+        ? '6. 测试阶段的产出含「测试结果 + 轻量审核问题清单」两段：测试失败**或**审核结论为「需修改」时都退回 devflow-developer，**同一阶段最多返工 1 轮**，第 2 轮仍不通过就停下向用户汇报，不要继续循环。'
+        : '6. 审核结论「需修改」或测试失败时退回 devflow-developer：**同一阶段最多返工 1 轮**，第 2 轮仍不通过就停下向用户汇报，不要继续循环。')
+      : '',
+    '7. 全部结束后用 task_board_manage({ action: \'record-external-outcome\', taskId, result, initiatedBy, summary }) 逐张回填子卡结论，回填要在本次执行结束前做完。',
   ]
   if (roles.length === 1) {
-    steps.push(`5. 本流水线只有「${roles[0].label}」一个阶段：拿到结论就收尾，不要自行加开发或测试阶段——需要动手时先向用户确认。`)
+    steps.push('本流水线只有「' + roles[0].label + '」一个阶段：拿到结论就收尾，不要自行加开发或测试阶段——需要动手时先向用户确认。')
   }
-  steps.push('6. 收尾汇报：只有本次**确实改动了代码**（子卡回填的 summary 里有改过的文件路径）时，才用 impact_analyze 汇报影响范围与测试点，并按 devflow-review 的精简格式输出。整个过程没有代码改动（纯分析、只读排查、仅给结论）时，直接汇总各阶段结论即可，不要调用 impact_analyze——它只会重复你已经知道的文件清单和一张没有变更的测试点表。')
+  steps.push('收尾汇报：只有本次**确实改动了代码**（子卡回填的 summary 里有改过的文件路径）时，才用 impact_analyze 汇报影响范围与测试点（精简格式）；没有落盘改动就直接汇总各阶段结论，不要调用 impact_analyze。')
 
   return [
     '需求原文：',
@@ -362,10 +393,11 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
   return {
     name: 'devflow_team',
     description:
-      '发布一条新需求：按流水线在看板建根卡与对应数量的角色子卡并启动，由 liangshen 主控用 subagent 按序派发。'
+      '发布一条新需求到多 agent 协作流程：按流水线在看板建根卡与对应数量的角色子卡并启动，由 liangshen 主控用 subagent 按序派发。'
       + 'pipeline 决定建几张卡：P0 直做（0 张，自己在会话里做完）/ P1 只分析（1 张）/ P2 改+验（2 张）/ P3 标准（3 张）/ P4 全量（4 张）。'
       + '先判断需求属于哪一档再调用，不要一律用 P4。'
-      + '用户给出需求、且不是单文件小改时调用；单文件小改自己直接做，不必建卡。',
+      + '只在用户显式发起（发送 /devflow-team 指令，或明确说要用多 agent 协作/建卡）时调用；'
+      + '用户只是给了需求而没有显式发起时，不要调用，在本会话直接完成。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -385,8 +417,8 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
             '必填，流水线档位——由你先判断这条需求需要几个阶段，不要一律选 P4。'
             + 'P0 直做（单文件小修、明确 bug、目标已定，不建子卡，你在本会话做完）/ '
             + 'P1 只分析（只要结论或影响面、不改代码）/ '
-            + 'P2 改+验（≤3 文件、改动明确、有测试）/ '
-            + 'P3 标准（多文件、不动架构与契约）/ '
+            + 'P2 改+验（≤3 文件、改动明确、有测试；省略 pipeline 时的默认档）/ '
+            + 'P3 标准（多文件、需要专门的分析阶段、不动架构与契约）/ '
             + 'P4 全量（跨模块、改接口契约、高风险）。'
             + '拿不准时选低一档：之后还能加卡，选高了已经付过钱。',
         },
