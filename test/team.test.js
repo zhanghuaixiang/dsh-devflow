@@ -1,7 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   createTeamEntryTool,
+  createTeamSubtasks,
   TEAM_ROLES,
   TEAM_PIPELINES,
   DEFAULT_PIPELINE,
@@ -21,20 +23,31 @@ import {
 function fakeBoard({ failCreateFor } = {}) {
   const calls = []
   const tasks = []
-  const apply = (requestId, action, initiator) => {
-    calls.push({ requestId, action, initiator })
-    if (action.kind === 'create') {
-      const label = action.input.title
-      if (failCreateFor && label.includes(failCreateFor)) throw new Error('subtask depth limit (1) exceeded')
-      tasks.push({ id: action.id, title: action.input.title, parentId: action.input.parentId, status: 'todo' })
-    }
-    if (action.kind === 'run') {
-      const task = tasks.find(item => item.id === action.taskId)
-      if (task) task.status = 'running'
-    }
-    return { schemaVersion: 7, revision: calls.length, tasks }
+  const board = {
+    calls,
+    tasks,
+    failCreateFor,
+    apply(requestId, action, initiator) {
+      calls.push({ requestId, action, initiator })
+      if (action.kind === 'create') {
+        const label = action.input.title
+        if (board.failCreateFor && label.includes(board.failCreateFor)) throw new Error('subtask depth limit (1) exceeded')
+        tasks.push({ id: action.id, title: action.input.title, parentId: action.input.parentId, tags: action.input.tags, status: 'todo' })
+      }
+      if (action.kind === 'run') {
+        const task = tasks.find(item => item.id === action.taskId)
+        if (task) task.status = 'running'
+      }
+      if (action.kind === 'update') {
+        // the real ledger applies patches to the card; the double must too, or
+        // a `status: 'failed'` write would silently vanish from the double
+        const task = tasks.find(item => item.id === action.taskId)
+        if (task) Object.assign(task, action.patch)
+      }
+      return { schemaVersion: 7, revision: calls.length, tasks }
+    },
   }
-  return { apply, calls, tasks }
+  return board
 }
 
 function toolFor(board, presets) {
@@ -157,7 +170,8 @@ test('一条需求建出根卡与四张子卡并启动根卡', async () => {
     // 子卡不钉权限：它不会被执行，钉一个只会误导（tester 实际有终端）
     assert.equal(subtask.input.permission, undefined)
     assert.match(subtask.input.prompt, new RegExp(role.preset))
-    assert.match(subtask.input.prompt, /把登录改成短信验证码登录/)
+    // 需求原文不再写进子卡（批次 3）：主控派发时才带，否则同一份原文每张卡复制一遍
+    assert.ok(!subtask.input.prompt.includes('把登录改成短信验证码登录'), '子卡不应携带需求原文')
     // tag names are capped at 32 characters by the ledger
     assert.ok(subtask.input.tags[0].name.length <= 32)
   }
@@ -248,15 +262,34 @@ test('notes 写进子卡 prompt，避免下一段重新摸一遍', async () => {
   }
 })
 
-test('角色卡 prompt 带工具预算，防止过度探索', async () => {
+test('角色卡 prompt 带工具预算（产出与边界住在 persona，不复制进子卡）', async () => {
   const board = fakeBoard()
   await toolFor(board).execute(args({ requirement: '加导出' }), exec)
   const subtasks = board.calls.filter(call => call.action.kind === 'create' && call.action.input.parentId)
   assert.equal(subtasks.length, 4)
   for (const call of subtasks) {
     assert.match(call.action.input.prompt, /工具调用预算 \d+ 步以内/)
-    assert.match(call.action.input.prompt, /结论先行/)
+    // 批次 3：产出清单与边界移交 persona，子卡不再带「必须产出/边界」块
+    assert.ok(!call.action.input.prompt.includes('必须产出'), '子卡不应再带产出清单')
+    assert.ok(!call.action.input.prompt.includes('边界：'), '子卡不应再带边界声明')
   }
+})
+
+test('analyst 与 tester 卡 prompt 接线 impact_analyze 引擎', async () => {
+  const board = fakeBoard()
+  await toolFor(board).execute(args({ requirement: '加导出' }), exec)
+  const subtasks = board.calls.filter(call => call.action.kind === 'create' && call.action.input.parentId)
+  const byPreset = preset => subtasks.find(call => call.action.input.mode === preset)?.action.input.prompt
+  const analyst = byPreset('devflow-analyst')
+  const tester = byPreset('devflow-tester')
+  assert.ok(analyst, 'P4 应建 analyst 卡')
+  assert.ok(tester, 'P4 应建 tester 卡')
+  // analyst：targets 前瞻 + 引擎不可用时的回退路径
+  assert.match(analyst, /impact_analyze\(\{ targets/ )
+  assert.match(analyst, /引擎不可用或结果为空时回退/)
+  // tester：读工作区变更拿 mustRun/testPoints，并保留「静态召回以实际执行为准」的兜底
+  assert.match(tester, /impact\.mustRun/)
+  assert.match(tester, /静态召回/)
 })
 
 test('根卡 prompt 在建完子卡后被补上子卡清单', async () => {
@@ -289,15 +322,33 @@ test('根卡 prompt 声明的阶段数与实际建卡数一致', async () => {
   assert.ok(!prompt.includes('devflow-reviewer'))
 })
 
-test('tester 子卡 prompt 带合并轻量审核产出（P2/P3 兼任审核）', async () => {
-  const board = fakeBoard()
-  await toolFor(board).execute({ requirement: '加导出', pipeline: 'P2' }, exec)
-  const testerCard = board.calls.filter(call => call.action.kind === 'create')
+test('tester 子卡 prompt 按档位携带轻量审核段（P2/P3 有，P4 无）', async () => {
+  // P2：没有独立 reviewer，tester 子卡带轻量审核条款（预算 ≤3 步、1 条 [阻断] 即停）
+  const p2 = fakeBoard()
+  await toolFor(p2).execute({ requirement: '加导出', pipeline: 'P2' }, exec)
+  const p2Tester = p2.calls.filter(call => call.action.kind === 'create')
     .map(call => call.action.input)
     .find(input => input.mode === 'devflow-tester')
-  assert.match(testerCard.prompt, /轻量 diff 审核/)
-  assert.match(testerCard.prompt, /文件路径:行号 — \[严重度\] 问题 — 建议/)
-  assert.match(testerCard.prompt, /不要自己动手修/)
+  assert.match(p2Tester.prompt, /轻量审核 ≤3 步/)
+  assert.match(p2Tester.prompt, /文件路径:行号 — \[严重度\] 问题 — 建议/)
+  assert.match(p2Tester.prompt, /审核只看不改/)
+
+  // P3 同样没有 reviewer，也要带
+  const p3 = fakeBoard()
+  await toolFor(p3).execute({ requirement: '加导出', pipeline: 'P3' }, exec)
+  const p3Tester = p3.calls.filter(call => call.action.kind === 'create')
+    .map(call => call.action.input)
+    .find(input => input.mode === 'devflow-tester')
+  assert.match(p3Tester.prompt, /轻量审核/)
+
+  // P4 有独立 reviewer：同一份 diff 读两遍只花两份钱，tester 子卡不带审核段
+  const p4 = fakeBoard()
+  await toolFor(p4).execute(args({ requirement: '加导出' }), exec)
+  const p4Tester = p4.calls.filter(call => call.action.kind === 'create')
+    .map(call => call.action.input)
+    .find(input => input.mode === 'devflow-tester')
+  assert.ok(!p4Tester.prompt.includes('轻量审核'), 'P4 tester 卡不应带轻量审核段')
+  assert.ok(!p4Tester.prompt.includes('文件路径:行号'))
 })
 
 test('P2 根卡退回门禁读 tester 的两段产出（合并审核）', async () => {
@@ -319,65 +370,13 @@ test('P4 根卡退回门禁仍指独立 reviewer', async () => {
   assert.doesNotMatch(prompt, /「测试结果 \+ 轻量审核问题清单」/)
 })
 
-test('P3 子卡不包含 reviewer 角色（独立审核只存在于 P4）', async () => {
-  const board = fakeBoard()
-  await toolFor(board).execute({ requirement: '加导出', pipeline: 'P3' }, exec)
-  const modes = board.calls.filter(call => call.action.kind === 'create')
-    .map(call => call.action.input.mode)
-    .filter(Boolean)
-  assert.ok(!modes.includes('devflow-reviewer'))
-  assert.deepEqual(modes, ['devflow-analyst', 'devflow-developer', 'devflow-tester'])
-})
-
-test('根卡收尾指令把 impact_analyze 限定为「确实改过代码」', async () => {
-  const board = fakeBoard()
-  await toolFor(board).execute(args({ requirement: '加导出', pipeline: 'P2' }), exec)
-  const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
-  assert.match(prompt, /确实改动了代码/)
-  assert.match(prompt, /不要调用 impact_analyze/)
-  // 不能出现「最后无条件用 impact_analyze 汇总」这种话
-  assert.doesNotMatch(prompt, /最后按 devflow-review 的精简格式汇报影响范围/)
-})
-
-test('根卡派发指令要求上一阶段结论强制传递，且与 notes 重复时去重', async () => {
-  const board = fakeBoard()
-  await toolFor(board).execute({ requirement: '加导出', pipeline: 'P3' }, exec)
-  const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
-  assert.match(prompt, /上一阶段的结论必须原样拼进/)
-  assert.match(prompt, /无上游结论/)
-  assert.match(prompt, /重复时只保留最新一份/)
-})
-
-test('根卡派发指令要求每阶段向用户实时播报进度', async () => {
-  const board = fakeBoard()
-  await toolFor(board).execute({ requirement: '加导出', pipeline: 'P2' }, exec)
-  const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
-  assert.match(prompt, /播报进度|向用户播报/)
-  assert.match(prompt, /不能全程静默/)
-})
-
-test('根卡派发指令限制返工轮数（有开发+验证阶段的档位）', async () => {
-  for (const pipeline of ['P3', 'P4']) {
-    const board = fakeBoard()
-    await toolFor(board).execute(args({ requirement: '加导出', pipeline }), exec)
-    const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
-    assert.match(prompt, /最多返工 1 轮/, `${pipeline} 应带返工上限`)
-    assert.match(prompt, /第 2 轮仍不通过就停下/, `${pipeline} 应带停止条件`)
-  }
-  // P2 也有开发与测试（tester 属于验证角色），同样带返工上限
-  const board = fakeBoard()
-  await toolFor(board).execute({ requirement: '加导出', pipeline: 'P2' }, exec)
-  const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
-  assert.match(prompt, /最多返工 1 轮/)
-})
-
 test('P4 根卡派发指令要求审核与测试并行派发', async () => {
   const board = fakeBoard()
   await toolFor(board).execute(args({ requirement: '加导出', pipeline: 'P4' }), exec)
   const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
   assert.match(prompt, /同时派发/)
   assert.match(prompt, /并行只约束派发/)
-  assert.match(prompt, /每段结果出来就立刻回填/)
+  assert.match(prompt, /先到的先回填并播报，不等另一段/)
 })
 
 test('P2 根卡不出现并行派发指令（没有审核段）', async () => {
@@ -397,11 +396,13 @@ test('默认档是 P2：省略 pipeline 时不允许了', async () => {
   ])
 })
 
-test('P1 只分析的根卡同样不要求跑影响分析', async () => {
+test('P1 只分析的根卡只派分析阶段，动手前先问用户', async () => {
   const board = fakeBoard()
   await toolFor(board).execute(args({ requirement: '查一下这个模块怎么用', pipeline: 'P1' }), exec)
   const prompt = board.calls.filter(call => call.action.kind === 'update')[0].action.patch.prompt
-  assert.match(prompt, /不要调用 impact_analyze/)
+  // impact_analyze 的收尾限定（没改代码就不跑）已迁 liangshen persona；根卡只保留档位差异点
+  assert.match(prompt, /拿到结论就收尾/)
+  assert.match(prompt, /需要动手时先向用户确认/)
   assert.ok(!prompt.includes('devflow-developer'))
 })
 
@@ -466,6 +467,110 @@ test('子卡建失败时如实报告已建到哪一步', async () => {
   assert.equal(result.tasks.length, 2)
   assert.match(result.message, /代码审核/)
   assert.equal(board.calls.filter(call => call.action.kind === 'run').length, 0)
+
+  // 批次 4：失败时根卡必须落到 failed，不能留在 todo 假装还能跑
+  const root = board.tasks.find(item => item.parentId === undefined)
+  assert.equal(root.status, 'failed')
+})
+
+test('建卡幂等（批次 4）：带已有子卡重入时复用旧卡，只补缺的角色', () => {
+  const board = fakeBoard()
+  const roles = rolesForPipeline('P3') // 分析、开发、测试
+  const existingTasks = [
+    { id: 'kept-analyst', title: '需求分析 · 旧卡', parentId: 'root-1', tags: [{ name: '需求分析' }] },
+    { id: 'kept-developer', title: '代码开发 · 旧卡', parentId: 'root-1', tags: [{ name: '代码开发' }] },
+  ]
+  const tasks = createTeamSubtasks(board, {
+    rootId: 'root-1',
+    title: '续建半棵树',
+    roles,
+    existingTasks,
+  })
+  // 前两张复用，第三张新建：不产生重复的森林
+  assert.deepEqual(tasks.map(task => task.taskId), ['kept-analyst', 'kept-developer', tasks[2].taskId])
+  assert.equal(tasks[0].reused, true)
+  assert.equal(tasks[1].reused, true)
+  assert.equal(tasks[2].reused, undefined)
+  const creates = board.calls.filter(call => call.action.kind === 'create')
+  assert.equal(creates.length, 1, '只应新建缺失的测试卡')
+  assert.equal(creates[0].action.input.mode, 'devflow-tester')
+  assert.equal(creates[0].action.input.parentId, 'root-1')
+})
+
+test('建卡幂等（批次 4）：同一角色标签不会建出第二张卡', () => {
+  const board = fakeBoard()
+  const roles = rolesForPipeline('P2')
+  const existingTasks = [
+    { id: 'kept-developer', title: '代码开发 · 旧卡', parentId: 'root-1', tags: [{ name: '代码开发' }] },
+    { id: 'kept-tester', title: '代码测试 · 旧卡', parentId: 'root-1', tags: [{ name: '代码测试' }] },
+  ]
+  const tasks = createTeamSubtasks(board, { rootId: 'root-1', title: '全齐', roles, existingTasks })
+  assert.equal(tasks.length, 2)
+  assert.ok(tasks.every(task => task.reused === true))
+  assert.equal(board.calls.filter(call => call.action.kind === 'create').length, 0, '角色卡全齐时零新建')
+})
+
+test('devflow_team 失败消息引导幂等续建，且不会把已建卡重复建一遍（批次 4）', async () => {
+  const board = fakeBoard({ failCreateFor: '代码测试' })
+  const tool = toolFor(board)
+  // 第一次调用：P2 建出开发卡后在测试卡处被拒
+  const first = await tool.execute({ requirement: '加导出', pipeline: 'P2' }, exec)
+  assert.equal(first.ok, false)
+  assert.match(first.message, /幂等/, '失败消息要告诉调用方续建是幂等的')
+  assert.equal(first.tasks.length, 1, '报告已建到哪一步')
+  assert.equal(first.tasks[0].reused, undefined, '首次建卡没有复用')
+
+  // devflow_team 每次调用都建新根卡（跨调用不共享根），所以跨调用的复用
+  // 由同一根卡的续建承担：解除拒绝后用 createTeamSubtasks 直接验证。
+  board.failCreateFor = undefined
+  const roles = rolesForPipeline('P2')
+  const createdTasks = board.tasks.filter(item => item.parentId === first.rootTaskId)
+  const secondTasks = createTeamSubtasks(board, {
+    rootId: first.rootTaskId,
+    title: '加导出',
+    roles,
+    existingTasks: createdTasks,
+  })
+  assert.equal(secondTasks.length, 2)
+  assert.equal(secondTasks[0].reused, true, '旧开发卡被复用')
+  assert.equal(secondTasks[0].taskId, first.tasks[0].taskId)
+  assert.equal(secondTasks[1].reused, undefined, '缺失的测试卡被补建')
+  // 幂等的最终形态：同一根卡下同一个角色只有一张卡
+  const labelCounts = board.tasks
+    .filter(item => item.parentId === first.rootTaskId)
+    .flatMap(item => item.tags.map(tag => tag.name))
+  assert.equal(labelCounts.filter(name => name === '代码开发').length, 1)
+  assert.equal(labelCounts.filter(name => name === '代码测试').length, 1)
+})
+
+test('启动被拒时根卡也标 failed（批次 4）', async () => {
+  const board = fakeBoard()
+  // run 被看板拒绝
+  const originalApply = board.apply
+  board.apply = (requestId, action, initiator) => {
+    if (action.kind === 'run') throw new Error('permission gate refused the run')
+    return originalApply(requestId, action, initiator)
+  }
+  const result = await toolFor(board).execute(args({ requirement: '加导出' }), exec)
+  assert.equal(result.ok, false)
+  assert.equal(result.reason, 'run-refused')
+  const root = board.tasks.find(item => item.parentId === undefined)
+  assert.equal(root.status, 'failed', '启动失败的根卡必须落到 failed')
+})
+
+test('中断止损与回填核对规则住在 liangshen persona，不重复进 rootPrompt（批次 4 / B7）', async () => {
+  const board = fakeBoard()
+  await toolFor(board).execute(args({ requirement: '加导出' }), exec)
+  const rootCreate = board.calls.find(call => call.action.kind === 'create' && call.action.input.parentId === undefined)
+  const prompt = rootCreate.action.input.prompt
+  // 单一来源（批次 3 的 B7）：这些规则迁移进 persona，rootPrompt 不再全文复制
+  assert.ok(!prompt.includes('1.5 倍'), 'rootPrompt 不应重复 persona 的止损规则')
+  const yaml = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  const persona = yaml.split('- id: preset-liangshen')[1] ?? ''
+  assert.ok(persona, 'cordis.patch.yml 应含 preset-liangshen 段')
+  assert.match(persona, /1\.5 倍/, 'persona 应写明 interrupt 只允许超预算 1.5 倍使用')
+  assert.match(persona, /轮次：/, 'persona 应写明回填 summary 带轮次字段')
+  assert.match(persona, /git status/, 'persona 应写明开发卡回填前核对工作区变更')
 })
 
 test('缺少 liangshen 预设时不启动，避免起一个没主控的卡', async () => {

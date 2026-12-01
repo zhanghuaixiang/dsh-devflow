@@ -55,6 +55,32 @@ const ROLES = ['devflow-analyst', 'devflow-developer', 'devflow-reviewer', 'devf
  */
 const ORCHESTRATOR = 'liangshen'
 
+/**
+ * js-yaml-free guard rails: when js-yaml is not resolvable from this workspace,
+ * the structured assertions above are skipped entirely — including the
+ * "read-only roles must not mount a shell" guard. These regex checks on the raw
+ * patch text keep the critical tool boundaries protected in every environment.
+ * They assert only stable, single-line shapes; anything structural stays in the
+ * YAML-parsed tests.
+ */
+test('patch 文本守护：只读角色无 shell 行（不依赖 js-yaml）', { skip: skip ? false : undefined }, () => {
+  const blockOf = (presetId) => {
+    const start = patchText.indexOf(`id: ${presetId}`)
+    assert.ok(start > 0, `preset ${presetId} not found in patch text`)
+    const next = patchText.indexOf('- id: preset-', start + 1)
+    return patchText.slice(start, next === -1 ? patchText.length : next)
+  }
+  for (const role of ['devflow-analyst', 'devflow-reviewer']) {
+    const block = blockOf(role)
+    assert.ok(!/name: '@deepseek-ai\/dsh-tool-pwsh'/.test(block), `${role} must not mount pwsh`)
+    assert.ok(!/name: '@deepseek-ai\/dsh-tool-bash'/.test(block), `${role} must not mount bash`)
+    assert.ok(!/name: '@deepseek-ai\/dsh-tool-subagent'/.test(block), `${role} must not mount subagent`)
+  }
+  const developer = blockOf('devflow-developer')
+  assert.ok(!/name: '@deepseek-ai\/dsh-tool-web'/.test(developer), 'developer must not mount tool-web')
+  assert.ok(!/name: '@deepseek-ai\/dsh-tool-present'/.test(developer), 'developer must not mount present')
+})
+
 const byId = id => presetRows.find(row => row.config.id === id)
 /** Preset rows may nest entry lists inside a `cordis:group`; these tests want them flat. */
 const flatten = entries => entries.flatMap(entry => (
@@ -203,6 +229,64 @@ test('persona 都使用 {{model}} 变量并被 interpolation 覆盖', { skip }, 
   }
 })
 
+test('developer 瘦身：不挂 tool-web 与 present，todo 不允许并行挂起', { skip }, () => {
+  const names = pluginsOf('devflow-developer').map(plugin => plugin.name)
+  assert.ok(!names.includes('@deepseek-ai/dsh-tool-web'), 'developer must not mount tool-web（查文档由主控 fetch 后拼进 prompt）')
+  assert.ok(!names.includes('@deepseek-ai/dsh-tool-present'), 'developer must not mount present（产出是文本汇报给主控）')
+  const todo = pluginNamed('devflow-developer', '@deepseek-ai/dsh-tool-todo')
+  assert.ok(todo, 'developer keeps the todo tool')
+  assert.notEqual(todo.config?.allowParallelInProgress, true, '20 步预算角色应线性推进，不允许并行 in-progress')
+})
+
+test('persona 与 TEAM_ROLES 契约一致：产出清单与引擎接线两边都提', { skip }, () => {
+  // 引擎接线（批次 1）：persona 与卡 prompt 必须同向提示 impact_analyze，
+  // 否则一边教用引擎、一边只教 grep，行为会取决于哪份指令后读到。
+  const analyst = pluginNamed('devflow-analyst', '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(analyst, /impact_analyze\(\{ targets/, 'analyst persona 应含 targets 前瞻')
+  const tester = pluginNamed('devflow-tester', '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(tester, /impact_analyze/, 'tester persona 应含引擎选测试')
+  assert.match(tester, /mustRun/)
+  // 验证分工（批次 2）：developer 冒烟、tester 完整，persona 与 budget 文案同向。
+  const developer = pluginNamed('devflow-developer', '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(developer, /冒烟级验证/, 'developer persona 应限定冒烟级验证')
+  assert.match(developer, /完整测试套件由测试角色跑/)
+})
+
+test('批次 3 persona 契约：交接块 / 不提问 / 审核档位 / 返工四段模板', { skip }, () => {
+  // B5：analyst 第四段从「验收标准」换成「测试要点」，并带 ≤800 字交接块
+  const analyst = pluginNamed('devflow-analyst', '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(analyst, /测试要点/, 'analyst persona 应产出测试要点')
+  assert.match(analyst, /testPoints/, '测试要点应引用引擎 testPoints')
+  assert.ok(!analyst.includes('验收标准'), 'B5：analyst 不再产出「验收标准」段')
+  assert.match(analyst, /交接块/, 'analyst persona 应带交接块')
+  assert.match(analyst, /800 字/, '交接块应有长度上限')
+  // B11：analyst 不再向用户提问（也没有 ask-user 工具行）
+  assert.ok(!/ask_user_question|向用户提问/.test(analyst.replace(/不要向用户提问[^。]*。/g, '').replace(/由主控汇总后统一问/g, '')), 'B11：analyst persona 除禁止句外不应教提问')
+  assert.equal(pluginNamed('devflow-analyst', '@deepseek-ai/dsh-tool-ask-user'), undefined, 'B11：analyst 不应挂 ask-user 工具')
+  assert.match(analyst, /待用户决策/, 'B11：待决策项应走交接块')
+
+  // B3/B4：tester 的审核是档位条件化的，且轻量审核 ≤3 步
+  const tester = pluginNamed('devflow-tester', '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(tester, /P2\/P3/, 'B3：tester persona 应写明 P2/P3 兼审核')
+  assert.match(tester, /P4 有独立 reviewer/, 'B3：P4 时 tester 不审核')
+  assert.match(tester, /≤3 步/, 'B4：轻量审核预算 ≤3 步')
+  assert.match(tester, /\[阻断\]/, 'B4：1 条 [阻断] 即停')
+  // B6：tester 产出要对照上游测试要点写覆盖与放弃原因
+  assert.match(tester, /放弃了哪些/, 'B6：tester 产出应含消费项（放弃项及原因）')
+
+  // B1/B2：主控返工优先续聊原会话，且带四段模板
+  const orchestrator = pluginNamed(ORCHESTRATOR, '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(orchestrator, /send_message 续聊/, 'B1：返工应优先续聊原会话')
+  assert.match(orchestrator, /需求原文/, 'B2：四段模板第 1 段')
+  assert.match(orchestrator, /首轮改动的文件清单与验证结果/, 'B2：四段模板第 2 段')
+  assert.match(orchestrator, /退回问题清单原文/, 'B2：四段模板第 3 段')
+  assert.match(orchestrator, /只改清单内文件/, 'B2：四段模板第 4 段')
+  // B7：通用规则迁入 persona（根卡不再重复）
+  assert.match(orchestrator, /record-external-outcome/, 'B7：回填动作在 persona')
+  assert.match(orchestrator, /settle/, 'B7：settle 兜底在 persona')
+  assert.match(orchestrator, /最多返工 1 轮/, '返工上限在 persona')
+})
+
 test('角色 persona 写明不可提交与自身工具边界', { skip }, () => {
   const developer = pluginNamed('devflow-developer', '@deepseek-ai/dsh-persona').config.prefix
   assert.match(developer, /不要调用 devflow_commit/)
@@ -217,4 +301,20 @@ test('角色 persona 写明不可提交与自身工具边界', { skip }, () => {
   const orchestrator = pluginNamed(ORCHESTRATOR, '@deepseek-ai/dsh-persona').config.prefix
   assert.match(orchestrator, /devflow-team skill/)
   for (const role of ROLES) assert.ok(orchestrator.includes(role), `orchestrator persona omits ${role}`)
+})
+
+test('批次 4 persona 契约：中断止损 / git 白名单 / 回填轮次与核对', () => {
+  // 主控：interrupt 只允许在超预算 1.5 倍时使用，提前打断是白付
+  const orchestrator = pluginNamed(ORCHESTRATOR, '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(orchestrator, /1\.5 倍/, 'liangshen persona 应写明超预算 1.5 倍才可 interrupt')
+  assert.match(orchestrator, /轮次：/, 'liangshen persona 回填 summary 应固定带轮次字段')
+  assert.match(orchestrator, /git status 核对/, 'liangshen persona 回填开发卡前应核对工作区变更')
+
+  // developer：git 白名单——查改类放行，改历史与提交类全部禁止
+  const developer = pluginNamed('devflow-developer', '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(developer, /git 白名单/, 'developer persona 应有 git 白名单')
+  assert.match(developer, /git status \/ git diff \/ git log/, '白名单允许查改类动作')
+  for (const banned of ['git commit', 'git push', 'git checkout', 'git restore', 'git reset', 'git clean']) {
+    assert.match(developer, new RegExp(banned.replace(/ /g, ' ')), `白名单应明确禁止 ${banned}`)
+  }
 })

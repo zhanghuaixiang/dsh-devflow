@@ -4,8 +4,9 @@
 - **当前设计**：[DESIGN-v1.0.md](DESIGN-v1.0.md)（2026-11-17，用户提供，后续以它为准）
 - **旧设计**：[../impact-scope-plugin-design.md](../impact-scope-plugin-design.md)（v0.3，已归档）
 - **运行环境**：Windows / Node v24.21.0（DSH 内置运行时）/ DSH `D:\Soft\DeepseekHarness\resources\app.asar\dsh`
-- **验证命令**：`node --test test/analyze.test.js test/vue2.test.js test/git.test.js test/report.test.js test/commit.test.js test/commit-tool.test.js test/commit-command.test.js` → **71 pass / 0 fail**（2026-11-20）
+- **验证命令**：`node --test test/*.test.js` → **162 pass / 0 fail**（2026-12-01，批次 4 后）
 - **安装状态**：**未安装到 DSH profile**；真实 `ctx.tools.register`、`ctx.get('workingDirectory')` 行为尚未在运行时验证
+- **优化进行中**：多 agent 协作优化总览见 [OPTIMIZATION-REPORT.md](OPTIMIZATION-REPORT.md)，批次进度见文末「优化实施记录」
 
 ---
 
@@ -246,3 +247,116 @@ M1 静态证据层可用；M2 手动闭环已落地为 **`impact_analyze`（影�
 - 契约差分依赖快照；目前需显式 `--snapshot`（P0-8 修）。
 - 样式无自动化测试是常态，只出人工核对问题。
 - 不执行测试、不修改业务代码；插件未安装，以上均为本地引擎验证结果。
+
+---
+
+## 11. 优化实施记录（多 agent 协作优化，见 OPTIMIZATION-REPORT.md）
+
+> 来源：2026-11-27 四个只读 subagent 分角色分析（主控 / analyst / developer / tester+reviewer）的汇总结论。
+> 实施原则：各角色优化项之间不冲突；每项优化都服务于「交互高效、响应快」。
+
+### 批次 0 · 零风险微修 ✅（2026-12-01 完成，150 pass / 0 fail）
+
+| # | 改动 | 位置 | 状态 |
+|---|------|------|------|
+| 1 | 修 `,,` 双逗号数组空洞（系统提示多余空行） | [index.js](../index.js):39 | ✅ |
+| 2 | rootPrompt 第 7 步补 **settle 兜底**（回填被拒/子卡 running 时先 settle 再回填，防父卡判定覆盖子卡结论） | [src/team.js](../src/team.js) rootPrompt | ✅ |
+| 3 | rootPrompt 第 7 步措辞改为「收尾时确认每张子卡都有结论，漏的补上」，消除与第 5 步「边推进边回填」的矛盾 | 同上 | ✅ |
+| 4 | P4 并行文案补「两个完成通知先后到达时，先到的先回填并播报，不等另一段」 | [src/team.js](../src/team.js) rootPrompt 并行段 | ✅ |
+| 5 | 删 reviewer 的 readImage 挂载（无 shell 截不了图，审代码读图无场景；analyst/tester 的有据保留） | [cordis.patch.yml](../cordis.patch.yml) preset-devflow-reviewer | ✅ |
+| 6 | tester bounds 措辞对齐事实：「不直接改源码与仓库文件（fixture 等临时文件走 shell 临时目录）」，替代与 shell 能力矛盾的「不写文件」 | [src/team.js](../src/team.js):71 | ✅ |
+| 7 | `teamRootPrompt` 的 roles 缺省改为从 pipeline 推导（防「P2 标签 + 四角色清单」错配 prompt） | [src/team.js](../src/team.js) rootPrompt | ✅ |
+| 8 | 补 `buildValidatedTestPoints` 三分支直接测试（空集直返 / 有效归一化 / 无效清空带错误） | [test/report.test.js](../test/report.test.js) | ✅ |
+| 9 | 同步旧文案断言：P4 并行回填测试改锁新措辞 | [test/team.test.js](../test/team.test.js):380 | ✅ |
+
+**验证**：`node --test test/*.test.js` → 150 pass / 0 fail（含 report 17 / team 40 / board-entry 9 / presets 全组）。
+
+### 批次 1 · 引擎接线 ✅（2026-12-01 完成，151 pass / 0 fail）
+
+analyst 与 tester 的能力缺口同一模式：impact_analyze 对所有 preset 可见（host 级注册，index.js:435 无 `when` 门禁；index.js:322-323 注释明说这两个角色合法需要它），但两角色的 persona/卡 prompt 均未提及引擎，都在手工做引擎已算好的事（反向依赖 / mustRun / testPoints）。本批把「能力就位、提示未接线」补齐。
+
+| # | 改动 | 位置 | 状态 |
+|---|------|------|------|
+| 1 | analyst 预算行接线引擎：候选文件已知时先 `impact_analyze({ targets: [...] })` 一次拿反向依赖与测试召回，再抽读 2-3 个 inferred 边核实；引擎不可用/结果为空时回退 grep/glob | [src/team.js](../src/team.js) TEAM_ROLES analyst.budget | ✅ |
+| 2 | analyst persona 补同义指令（系统提示与卡 prompt 权重一致） | [cordis.patch.yml](../cordis.patch.yml) preset-devflow-analyst persona | ✅ |
+| 3 | tester persona 补「先调 impact_analyze（省略 paths，读 Git 工作区变更）拿 impact.mustRun 与 testPoints 作候选；引擎是静态召回，断言是否真能失败以实际执行为准」 | [cordis.patch.yml](../cordis.patch.yml) preset-devflow-tester persona | ✅ |
+| 4 | tester budget 同步补半句 | [src/team.js](../src/team.js) TEAM_ROLES tester.budget | ✅ |
+| 5 | tool 描述补 targets 例外：「以 targets 做开工前前瞻影响面分析不受此限」——原描述会吓退想用 targets 前瞻的 analyst | [src/tool.js](../src/tool.js):139 | ✅ |
+| 6 | 补断言测试：analyst 卡 prompt 含 targets 前瞻与回退路径、tester 卡 prompt 含 mustRun 与静态召回兜底 | [test/team.test.js](../test/team.test.js) | ✅ |
+
+**验证**：`node --test test/*.test.js` → 151 pass / 0 fail。
+
+### 批次 2 · 角色瘦身与预算形态 ✅（2026-12-01 完成，154 pass / 0 fail）
+
+developer 是唯一写权限+shell 角色，但挂载里混进了小改动场景用不上的工具（每个挂载都给冷启动会话加一份工具 schema），且验证深度文案与 budget 口径不一、预算是无形态的裸数字（analyst 34 步事故证明计划型约束遵守率更高）。
+
+| # | 改动 | 位置 | 状态 |
+|---|------|------|------|
+| 1 | developer 删 tool-web（查文档由主控 fetch 后拼进 prompt，persona 补「不要自己上网」指引） | [cordis.patch.yml](../cordis.patch.yml) preset-devflow-developer | ✅ |
+| 2 | developer 删 present（产出是文本汇报给主控；消除绕过主控直接向用户发半成品的出口） | 同上 | ✅ |
+| 3 | developer todo 去 `allowParallelInProgress: true`（20 步预算角色线性推进，与「跑一次检查就收尾」冲突） | 同上 | ✅ |
+| 4 | 验证分工统一：persona 改「跑一次冒烟级验证（≤2 条命令）……完整测试套件由测试角色跑」，与 budget 的「冒烟验证 ≤3 步」同向；tester 的完整验证定位不变 | [cordis.patch.yml](../cordis.patch.yml) developer persona | ✅ |
+| 5 | developer 预算阶段化：「读 ≤5 步（可并行打包）、改 ≤8 步、冒烟验证 ≤3 步；任一阶段用超即停并向主控说明」 | [src/team.js](../src/team.js) TEAM_ROLES developer.budget | ✅ |
+| 6 | 新增 YAML 断言测试：developer 不挂 tool-web/present、todo 不允许并行挂起；persona 与 TEAM_ROLES 契约一致性断言（引擎接线、验证分工同向） | [test/presets.test.js](../test/presets.test.js) | ✅ |
+| 7 | 补不依赖 js-yaml 的文本守护：analyst/reviewer 无 shell/subagent、developer 无 web/present——消除 presets 测试整组静默 skip 时关键边界失去保护的问题 | 同上 | ✅ |
+
+**验证**：`node --test test/*.test.js` → 154 pass / 0 fail。
+
+### 批次 3 · 流程结构重构 ✅（2026-12-01 完成，152 pass / 0 fail）
+
+本批把「同一份指令三处全文维护」（G2）与「需求原文全文写进每张子卡」（G4）从结构上拆掉：通用规则收敛到 liangshen persona 单一来源，角色产出契约住各角色 persona，子卡与根卡只留档位差异点；返工改为暖会话续聊。
+
+| # | 改动 | 位置 | 状态 |
+|---|------|------|------|
+| B7 | rootPrompt 单一来源化：只留需求原文+notes+子卡清单+档位差异点；播报/拼结论/回填/settle 兜底/收尾 impact_analyze/返工上限**迁移**进 liangshen persona（迁移而非删除） | [src/team.js](../src/team.js) rootPrompt + [cordis.patch.yml](../cordis.patch.yml) liangshen persona | ✅ |
+| B8 | 子卡 prompt 精简：需求原文不入子卡；outputs/bounds 移交 persona；subtaskPrompt 新签名 `(role, index, { notes, pipeline })` 只带使命+预算；rootPrompt 显式写「需求原文与上游结论由你在 dispatch prompt 里带入」 | [src/team.js](../src/team.js) TEAM_ROLES/subtaskPrompt/createTeamSubtasks | ✅ |
+| B1 | 暖会话返工：返工优先 send_message 续聊原 developer 子 agent，仅原会话不可续才新开 subagent | [cordis.patch.yml](../cordis.patch.yml) 分派规则 + 派发手册 | ✅ |
+| B2 | 返工 prompt 四段模板：①需求原文 ②首轮改动清单与验证结果 ③退回问题清单原文 ④只改清单内文件 | 同上 | ✅ |
+| B3 | P4 tester 去轻量审核：subtaskPrompt 感知 pipeline，`rolesForPipeline(pipeline)` 含 reviewer 时才不追加 lightReview 段 | [src/team.js](../src/team.js) subtaskPrompt | ✅ |
+| B4 | P2/P3 审核降级：`lightReview` 字段「轻量审核 ≤3 步：读一次 diff（与选测试并行，一次两用）+ 直接调用方 grep 各 1-2 次，1 条 [阻断] 即停」 | [src/team.js](../src/team.js) TEAM_ROLES tester + tester persona | ✅ |
+| B5 | analyst 四段产出：「验收标准」→「测试要点」（引用引擎 testPoints），外加 ≤800 字交接块（结论+全部路径+待决策项） | [cordis.patch.yml](../cordis.patch.yml) analyst persona + [index.js](../index.js) 角色表/交接契约 | ✅ |
+| B6 | tester 产出消费项：上游测试要点与引擎 testPoints 有出入时以实际执行为准，说明覆盖了哪些、放弃了哪些及原因 | tester persona + 派发手册 §4 | ✅ |
+| B9 | skill 拆分：`devflow-team` 只留判档手册（触发条件/判档表/判定三步/三种入口/角色边界），新增 `devflow-team-dispatch` 派发手册（派发顺序/结论传递/回填/返工四段/收尾）；命令入口判档引用不变 | [index.js](../index.js) TEAM_SKILL_CONTENT + TEAM_DISPATCH_CONTENT | ✅ |
+| B10 | 看板 notes 通道：卡片描述里 `--- DevFlow notes ---` 标记后为上游结论，board-entry `splitNotes` 解析后传 createTeamSubtasks 的 notes；无标记时整段算需求（向后兼容） | [src/board-entry.js](../src/board-entry.js) | ✅ |
+| B11 | 删 analyst 的 tool-ask-user 挂载；persona 改「待决策问题写进交接块标『待用户决策』，主控汇总后统一问」；判档手册角色表同步 | [cordis.patch.yml](../cordis.patch.yml) analyst + [index.js](../index.js):153 | ✅ |
+| 测试 | 子卡不带需求原文/产出清单断言、lightReview 按档位断言（P2/P3 有 P4 无）、P2/P4 退回门禁分档断言、notes 通道两条、persona 批次 3 契约（交接块/不提问/≤3 步/四段模板/settle）、skill 注册清单含 devflow-team-dispatch | [test/team.test.js](../test/team.test.js) / [test/board-entry.test.js](../test/board-entry.test.js) / [test/presets.test.js](../test/presets.test.js) / [test/commit-command.test.js](../test/commit-command.test.js) | ✅ |
+
+**验证**：`node --test test/*.test.js` → 152 pass / 0 fail。
+
+### 批次 4 · 可靠性加固 ✅（2026-12-01 完成，162 pass / 0 fail）
+
+本批给多 agent 流水线补上失败与重入路径的可靠性：建卡幂等（重入复用不重复建）、失败落 failed（不留假 running）、Run 双击竞态防护、启动探针（宿主丢卡时自动降级）、主控止损手段（interrupt 1.5×）、developer git 白名单、回填轮次字段与工作区核对。
+
+| # | 改动 | 位置 | 状态 |
+|---|------|------|------|
+| C1 | 建卡幂等：`createTeamSubtasks` 新增 `existingTasks` 参数，按角色标签（`trimTo(role.label, 32)`）匹配已有子卡，命中即复用（tasks 项带 `reused: true`）不重复建卡；board-entry 展开前用 `host.tasks.list()` 按根卡 id 过滤出已有子卡传入 | [src/team.js](../src/team.js) createTeamSubtasks + [src/board-entry.js](../src/board-entry.js) raiseAndRestart | ✅ |
+| C2 | 失败落 failed：`markRootFailed`（best-effort `kind:'update'` patch `status:'failed'`）在 board-refused 与 run-refused 两条失败路径调用；失败消息引导幂等续建（同一根卡重入复用已建卡，不产生重复卡）。devflow_team 每次调用建新根卡，跨调用复用不成立，幂等只作用于同一根卡的续建 | [src/team.js](../src/team.js) execute + markRootFailed | ✅ |
+| C3 | Run 双击竞态防护：board-entry gate 内同步读写 `raising` 中间标记——第二次 Run 按下时读到 raising:true 直接放行不展开；每条退出路径 `clearRaising()`，失败后可重按 | [src/board-entry.js](../src/board-entry.js) RAISING_MARK + 拦截器 | ✅ |
+| C4 | 部分失败清理：展开半途抛错时，清理本次**新建**的卡（`reused !== true` 才删，复用卡保留），根卡标 failed；`board` 提升到 try 外使 catch 可达清理 | [src/board-entry.js](../src/board-entry.js) raiseAndRestart catch | ✅ |
+| C5 | 启动探针：建卡后对比 `tasks` 列表与 `host.tasks.list()`，新建卡全部不在存活列表 → 判定宿主不保留 gate 内建的卡，说明显式原因、禁用拦截器（probeFailed 旗标，进程生命周期内后续 Run 不再拦截）、根卡标 failed、清理新建卡 | [src/board-entry.js](../src/board-entry.js) probe + onProbeFailure | ✅ |
+| C6 | 主控止损：subagent-control 挂 `interrupt: true`；liangshen persona 写明只在**该阶段步数超出预算 1.5 倍仍无结论产出**时才可中断（提前打断是白付）；派发手册失控止损同步 | [cordis.patch.yml](../cordis.patch.yml) subagent-control + liangshen persona + [index.js](../index.js) 派发手册 | ✅ |
+| C7 | developer git 白名单：persona 写明允许 git status/diff/log、git add <文件>、构建/测试/lint；禁止 commit/push/checkout/restore/reset/clean 与改 .git，版本回退类上报主控由用户决定 | [cordis.patch.yml](../cordis.patch.yml) developer persona | ✅ |
+| C8 | 回填轮次字段：liangshen persona 收尾兜底扩展「回填 summary 末尾固定带『轮次：N』（N=该阶段开发轮次，返工一次为 2）」+「回填开发卡前先跑 git status 核对，summary 列的文件必须真在工作区变更里，对不上按 failed 回填并写明差异」；派发手册两条固定约定同步 | [cordis.patch.yml](../cordis.patch.yml) liangshen persona + [index.js](../index.js) 派发手册 | ✅ |
+| 测试 | 建卡幂等两条（重入复用/同标签不双建）、失败消息幂等指引 + 同角色单卡断言、启动被拒根卡落 failed（fakeBoard 支持 update patch）、raising 竞态两条（gate 同步写标记/第二次 Run 不双建/完成清除）、部分失败清理、启动探针禁用拦截（fakeBoard 支持 delete）、persona 批次 4 契约（1.5×/轮次/git status/白名单禁令清单）、派发手册两条约定与止损 | [test/team.test.js](../test/team.test.js) / [test/board-entry.test.js](../test/board-entry.test.js) / [test/presets.test.js](../test/presets.test.js) / [test/commit-command.test.js](../test/commit-command.test.js) | ✅ |
+
+**设计事实（批次 4 确认）**：devflow_team 无跨调用根卡查找——每次调用建新根卡，幂等复用只作用于同一根卡（board-entry 路径重入时按根卡 id 过滤已有子卡传入）。中断止损/轮次/git status 核对规则按 B7 单一来源住在 persona 与派发手册，rootPrompt 不重复。
+
+**验证**：`node --test test/*.test.js` → 162 pass / 0 fail。
+
+### 批次 5 · 开放项验证与 PROMPT_TEXT 收敛 ✅（2026-12-01 完成，164 pass / 0 fail）
+
+本批不新增流水线功能，把优化报告 §5 的 1/2/3/5/6/7 六条开放项逐条对安装介质源码查证并落地结论：两条转为实施（§5-2 收敛、§5-7 注释），两条确认无需动作（§5-1/§5-5），两条到查证边界按「工具面契约+插件防御性行为」记录（§5-3/§5-6）。
+
+| # | 结论 | 位置 | 状态 |
+|---|------|------|------|
+| V1（§5-1） | agent-loop `agents[]` 无硬步数上限（无 maxSteps/stepLimit/maxTurns/budget 字段）；persona 里的每段预算是纯 prompt 约束，唯一软上限钩子是 `agent/pre-step` reject（dsh-doc practices），本批不实施 | dsh-agent-loop 源码 + 报告 §5 | ✅ 记录 |
+| V2（§5-2） | **已实施收敛**：`AssembleContext` 是 merge-extensible，dsh-agent 通过 `runtime-types.ts` declare-module 注入 `agent?: Agent`，且 `assembleContextFor` 保证每次模型步 assemble 都带 `{ agent, scope: agent }`；section.text 改为回调 `({ agent }) => 角色预设 ? '' : PROMPT_TEXT`，判别复用工具门控同一 `presetOfAgent` 单一来源（fail-open：查不到预设保留文本）。角色冷启动不再付编排规则 token | [index.js](../index.js) section 注册 + presetOfAgent | ✅ 实施 |
+| V3（§5-3） | record-external-outcome 是 Host 的 task_board_manage 工具面动作，其 summary 处理（含传闻的 1000 字上限）实现不在安装介质内（全 dsh 树 grep 无此串），属查证边界；插件侧结论：回填 summary 是 prompt 约束的自由文本，建议防御性控制在 ≤1000 字内，派发手册已要求固定带「轮次：N」行 | Host 工具面契约 + 报告 §5 | ✅ 记录（不改代码） |
+| V4（§5-5） | 确认风险：dsh-tool-pwsh `promoteOnTimeout` 默认 true，前台命令超时转后台 job 后必须 `job_output`（dsh-tool-jobs）才能收输出；tester 预设未挂 tool-jobs → 长测试套件超时后 tester 拿不到结果。persona 已写「如实报告环境问题」，会掩盖此场景。**本批不改**（给 tester 挂 tool-jobs 会扩大工具面，待与用户确认后单独批次处理） | dsh-tool-pwsh/tool-jobs README + tester 预设 | ✅ 记录 |
+| V5（§5-6） | 插件侧不对称确认：chat 路径 `board.apply(randomUUID(), action, initiator=sessionIdOf(exec))`（team.js:487），board-entry 的 raiseAndRestart 与根卡 run 都不传 initiator；board.apply 缺省 initiator 时子卡 workspace 继承行为在 Host 侧（board 实现不在安装介质内），不可查证。现状可用（看板入口一直在跑），记录不对称，不改代码 | [src/team.js](../src/team.js) / [src/board-entry.js](../src/board-entry.js) | ✅ 记录（不改代码） |
+| V6（§5-7） | **注释落盘**：四处 `applyPatch: false` 均补动机注释——apply_patch 是 whole-patch admission 但 commit 后不回滚（官方 README "Patch commits do not roll back"），partial 效果留盘且 unknown 结果需重读；write（整文件原子替换）+edit（唯一匹配字面替换）已覆盖写场景，写入口越少越可审计 | [cordis.patch.yml](../cordis.patch.yml) :104/:214/:281/:416 四处 | ✅ 实施 |
+| 测试 | 新增 2 条：section 按 preset 收敛合同（角色 4 预设空文本、liangshen/standard/null 保留全文、text 必须是函数）+ 服务缺失 fail-open（agentPresets 缺失/agent undefined 保留全文） | [test/commit-command.test.js](../test/commit-command.test.js) | ✅ |
+
+**验证边界说明（本批确认的查证方法论）**：Web GUI task board 的 Host 实现（`record-external-outcome`/`board.apply` initiator 缺省行为）不在安装介质内，grep 全 dsh 树无命中——不可查证 ≠ 不存在，结论一律按「工具面契约（README/工具 schema 措辞）+ 插件侧防御性行为」书写，不在文档中断言 Host 内部行为。
+
+**验证**：`node --test test/*.test.js` → 164 pass / 0 fail（新增 2 条）。

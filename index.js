@@ -36,14 +36,15 @@ const PROMPT_TEXT = [
   '用户发送 /devflow-team 时：先按 devflow-team skill 判档（指令可带 P0-P4 显式指定，省略时默认 P2 改+验），再调 devflow_team；P0 直做不建子卡。',
   'devflow_team 返回 started: true 后，本会话不要自己再派发子卡里的角色——根卡会话里会派发；只在用户追问时用 task_board_get 查看进度。',
   'devflow_team 返回 P0 直做（reason: direct）时，不建子卡也不要派发 subagent，直接在本会话完成需求。',
-  'devflow_team 返回 ok: false 时，把 message 如实转述给用户，并给出手工替代方案（切换预设到 DevFlow 主控后由主控用 subagent 分派）。',,
+  'devflow_team 返回 ok: false 时，把 message 如实转述给用户，并给出手工替代方案（切换预设到 DevFlow 主控后由主控用 subagent 分派）。',
 ].join('\n')
 
-// Deliberately a skill, not a global prompt section: `apply()` runs in the Host
-// scope, so a section registered here would also reach the analyst, reviewer and
-// tester presets and tell them to delegate. Only the `liangshen` orchestrator mounts
-// the delegation tool, and its own persona carries the ordering rules; the
-// per-stage handoff contracts live here and are loaded on demand.
+// Deliberately a skill, not a static global prompt section: the section above IS
+// registered globally but its text resolves per assembly and returns '' inside
+// the four role presets (see the registration site). What must stay a skill is
+// the delegation handbook itself — only the `liangshen` orchestrator mounts the
+// delegation tool, and its per-stage handoff contracts are long enough that
+// loading them on demand beats paying them in every cold start.
 const TEAM_SKILL_CONTENT = `# DevFlow 团队编排手册
 
 ## 触发条件：只有用户显式要求才走多 agent 协作
@@ -150,24 +151,43 @@ subagent(
 | preset id | 角色 | 能做什么 | 不能做什么 |
 |---|---|---|---|
 | \`liangshen\` | 主控（你自己，看板强制使用的预设 id） | 读写、执行命令、分派、impact_analyze、devflow_team、devflow_commit | —— |
-| \`devflow-analyst\` | 需求分析 | 读文件、搜索、向用户提问 | 写文件、执行命令 |
+| \`devflow-analyst\` | 需求分析 | 读文件、搜索（不向用户提问：待决策项写进交接块，由主控汇总后统一问） | 写文件、执行命令 |
 | \`devflow-developer\` | 代码开发 | 读写、执行命令、跑构建 | 分派子 agent、提交 git |
 | \`devflow-reviewer\` | 代码审核（仅 P4） | 读文件、搜索 | 写文件、执行命令 |
-| \`devflow-tester\` | 代码测试（P2/P3 兼任轻量审核） | 读文件、执行命令跑测试 | 写文件、改源码 |
+| \`devflow-tester\` | 代码测试（P2/P3 子卡带轻量审核段） | 读文件、执行命令跑测试 | 写文件、改源码 |
 
 边界由 preset 挂载的工具决定，不是沙箱。不要指望子 agent 有别的能力。
 \`devflow_team\` 与 \`devflow_commit\` 在四个角色里都被隐藏，防止子 agent 再起一套卡树或绕过确认提交。
 
-## 派发顺序与回填
+## 之后：派发与回填见 devflow-team-dispatch skill
+
+判档完成后调用 \`devflow_team\`，它建卡并启动根卡。根卡会话里的派发顺序、结论传递、
+record-external-outcome 回填、返工模板与收尾口径见 \`devflow-team-dispatch\` skill（需要时加载）；
+各角色期望的产出格式写在角色自己的 persona 里，派发时不要抹掉子卡上的预算。
+
+若分析结论是「无需改代码」，就地停下：回填分析卡后收尾，不要继续建或派发开发/测试阶段。
+`
+
+// The dispatch half of the old team manual (batch 3, B9): the root-card session
+// needs the ordering/back-fill/rework rules, while the chat entry only needs
+// scope judging. Two smaller skills load faster than one 7k monolith, and the
+// chat entry no longer pays for rules it never uses.
+const TEAM_DISPATCH_CONTENT = `# DevFlow 派发手册（根卡主控用）
 
 按依赖顺序推进：需求分析 → 代码开发 → 验证。P4 的验证段是审核 ∥ 测试（并行派发）；P2/P3 的验证段只有测试。
 
 - **进度实时播报**：每个阶段派发前用一句话告知用户（例如「正在派发开发阶段 →」），子 agent 完成后立刻播报该阶段结论要点。用户要随时知道推进到哪一步，不能全程静默直到收尾。
-- **结论必须传递**：派发每一段时，把上一阶段的结论**原样拼进**子 agent 的 prompt（子卡内容之后接上结论文本）。缺结论的派发等于让下一段从零重摸，冷启动重读文件是这套流程里最贵的固定开销。确实没有上游结论时才允许省略，并在派发说明里写明。子卡 prompt 已带建卡时的 \`notes\`，拼接的结论与它重复时只保留最新一份。
-- **独立审核只存在于 P4**：P2/P3 没有审核卡——tester 的产出合并「测试结果 + 轻量审核问题清单」两段（契约变更、调用方遗漏、与仓库模式不一致），由它兼任轻量审核。这是省掉一整个冷启动会话的有意设计；不要在 P2/P3 里额外派发 reviewer。
-- **审核与测试并行**（仅 P4）：reviewer 与 tester 都不改源码、互不依赖，拿到开发结论后**同时派发**，不要串行——wall-clock 上唯一能省掉一整段的地方。并行只约束**派发**：每段结果出来就立刻回填，不必等另一段。
+- **prompt 必须自包含**：子卡上只有角色使命与预算，**需求原文不在子卡上**——派发时把三样一起拼进子 agent 的 prompt：需求原文 + 上一阶段的结论 + 子卡上的契约。缺结论的派发等于让下一段从零重摸，冷启动重读文件是这套流程里最贵的固定开销。确实没有上游结论时才允许省略，并写明「无上游结论」。子卡 prompt 已带建卡时的 \`notes\`，拼接的结论与它重复时只保留最新一份。
+- **独立审核只存在于 P4**：P2/P3 没有审核卡——tester 顺带做轻量 diff 审核（≤3 步：读一次 diff 与选测试并行、对直接调用方 grep 各 1-2 次、1 条 [阻断] 即停），产出含「测试结果 + 审核问题清单」。不要在 P2/P3 里额外派发 reviewer。
+- **审核与测试并行**（仅 P4）：reviewer 与 tester 都不改源码、互不依赖，拿到开发结论后**同时派发**。并行只约束**派发**：先到的先回填并播报，不等另一段。
 - **边推进边回填**：每段结束先回填该段结论再派发下一段，不要攒到最后。
-- **返工最多 1 轮**：退回门禁按档位取——P2/P3 看 tester 的两段产出（测试失败**或**审核「需修改」都退回 developer），P4 看独立 reviewer 的结论。退回后同一阶段最多返工 1 轮；第 2 轮仍不通过就停下向用户汇报，不要继续循环——每轮返工都是两个全新的冷启动会话。
+- **返工最多 1 轮，且优先续聊原会话**：退回门禁按档位取——P2/P3 看 tester 的两段产出（测试失败**或**审核「需修改」都退回 developer），P4 看独立 reviewer 的结论。退回时**优先用 send_message 续聊原来那个 developer 子 agent**——它带着首轮的完整上下文，省一次冷启动；仅当原会话不可续（超长、已结束且无法投递）才新开 subagent。返工 prompt 按四段写：
+  1. 需求原文（原样）；
+  2. 首轮改动的文件清单与验证结果；
+  3. 退回问题清单原文（一条不删）；
+  4. 只改清单内文件，除非问题明确指向别处。
+  第 2 轮仍不通过就停下向用户汇报，不要继续循环——每轮返工都是两个全新的冷启动会话。
+- **失控止损**：每个阶段步数超预算 1.5 倍且仍无结论产出时，才允许用 tool-subagent-control 的 interrupt 中断该子 agent（开发 20 步预算 → 30 步仍无改动清单才可打断）；提前打断会把正常推进的会话白付掉。中断后按四段模板续聊或新开会话补位。
 
 每张子卡都要回填结论，否则看板上它会一直停在运行中：
 
@@ -185,6 +205,12 @@ task_board_manage({
 （note 是「本次执行由父卡统一判定」），这时剩下的子卡会被打上同一个结果，即使某阶段其实没跑过。
 想让每张子卡的结论是它自己的，就边推进边回填。
 
+回填的两条固定约定（批次 4）：
+
+- **summary 末尾固定带一行「轮次：N」**（N = 该阶段经历的开发轮次，首轮 1、返工一次 2），供排查与统计。
+- **开发卡回填前先 git status 核对**：summary 里列的改动文件必须真的出现在工作区变更里；
+  对不上的按 failed 回填并写明差异，不要凭子 agent 的自述直接记成功。
+
 回填要求子卡上没有未结束的执行记录；如果它被手动跑过而卡在 running，先用
 \`task_board_manage({ action: 'settle', taskId })\` 收尾再回填。
 
@@ -192,27 +218,25 @@ task_board_manage({
 
 每张卡的 prompt 里都带一条**工具调用预算**（分析 12 步 / 开发 20 步 / 审核 12 步 / 测试 15 步），
 并要求结论先行。派发时不要把这个预算抹掉：实测 analyst 曾在很小的需求上花掉 34 步、126 万缓存读，
-超出预算的探索基本不产生额外结论。同样，把自己已经查到的结论用 \`notes\` 传下去，
-别让下一段从零再摸一遍——一个冷启动会话重读文件是这套流程里最贵的固定开销。
+超出预算的探索基本不产生额外结论。产出格式的完整定义在各角色 persona 里，这里只列交接要点：
 
-### 1. devflow-analyst 产出
-需求拆解（可验收条目）、受影响文件与模块（带路径）、风险与未知项、验收标准。
-把这份结论原样带进下一阶段的 prompt，不要概括掉路径。
+### 1. devflow-analyst
+四段产出：需求拆解（可验收条目）、受影响文件与模块（带路径）、风险与未知项、测试要点（引用引擎 testPoints），
+外加一段 ≤800 字的交接块：结论一句话 + 全部受影响路径 + 待决策项。把交接块原样带进下一阶段的 prompt，
+不要概括掉路径。待用户决策的问题在交接块里标「待用户决策」，由主控汇总后统一问，不要让角色直接问用户。
 **若结论是「无需改代码」，就地停下**：把分析卡回填成功后就收尾，不要继续建或派发开发/测试阶段。
 
 ### 2. devflow-developer 产出
 改动的文件路径、改了什么、验证命令与结果、未做的部分及原因。
-审核阶段需要这些路径，务必保留。
+审核与返工都依赖这些路径，务必保留。
 
 ### 3. devflow-reviewer 产出（仅 P4）
 每条问题一行 \`文件路径:行号 — [严重度] 问题 — 建议\`，最后给出"通过 / 需修改"。
-"需修改"时，把必须修的条目作为新 prompt 退回 developer。
+"需修改"时，按上面的四段模板退回 developer。
 
-### 4. devflow-tester 产出（P2/P3 兼任轻量审核）
-两段：
-1. 测试结果：真实执行结果——通过/失败数量、失败原因、覆盖面（正向 + 边界）、无法自动化项的手工复现步骤。
-2. 轻量审核问题清单（有才写）：每条一行 \`文件路径:行号 — [严重度] 问题 — 建议\`，严重度只用 [阻断]/[重要]/[建议]，最后给「通过 / 需修改」；只看本次改动文件与直接调用方，不另开探索。审核只看不改，发现必须修的问题就列出来，不要自己动手修。
-
+### 4. devflow-tester 产出
+测试结果：真实执行结果——通过/失败数量、失败原因、**对照上游测试要点说明覆盖了哪些、放弃了哪些及原因**、无法自动化项的手工复现步骤。
+P2/P3（子卡 prompt 带「轻量审核」段）时另含审核问题清单：每条一行 \`文件路径:行号 — [严重度] 问题 — 建议\`，最后给「通过 / 需修改」；P4 有独立 reviewer，不需要 tester 审核。
 测试失败**或**审核「需修改」时都退回 developer，并说明是断言不符还是环境问题。
 
 ## 收尾
@@ -313,6 +337,31 @@ const ROLE_PRESETS = new Set([
 ])
 
 /**
+ * Resolve the agent preset id recorded for an agent's session, or undefined
+ * when it cannot be determined. Fail-soft on purpose — an unresolved preset
+ * service, a missing session, or a lookup error all collapse to undefined so
+ * every caller decides its own fail-open behavior. This is the single source
+ * the tool gate and the prompt-section gate both read, so they can never
+ * disagree about which preset a session runs.
+ */
+function presetOfAgent(ctx, agent) {
+  const session = agent?.session
+  if (!session) return undefined
+  let registry
+  try {
+    registry = ctx.get('agentPresets')
+  } catch {
+    return undefined
+  }
+  if (!registry?.presetForSession) return undefined
+  try {
+    return registry.presetForSession(session) ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * Build a `when` condition that hides a tool from the four role presets. The
  * Host row registers tools process-wide, so without a gate a read-only reviewer
  * or the developer would still see `devflow_commit` and could commit without the
@@ -322,27 +371,13 @@ const ROLE_PRESETS = new Set([
  * `impact_analyze` stays visible everywhere: the analyst and tester legitimately
  * want the impact surface.
  *
- * Fail-open on purpose — an unresolved preset service, a missing session, or a
- * session with no recorded preset keeps the tool visible, so ordinary `standard`
- * sessions never lose it.
+ * Fail-open on purpose — an undeterminable preset (undefined) keeps the tool
+ * visible, so ordinary `standard` sessions never lose it.
  */
 function hideInRolePresets(ctx) {
   return ({ agent }) => {
-    const session = agent?.session
-    if (!session) return true
-    let registry
-    try {
-      registry = ctx.get('agentPresets')
-    } catch {
-      return true
-    }
-    if (!registry?.presetForSession) return true
-    try {
-      const preset = registry.presetForSession(session)
-      return preset === null || !ROLE_PRESETS.has(preset)
-    } catch {
-      return true
-    }
+    const preset = presetOfAgent(ctx, agent)
+    return preset === undefined || !ROLE_PRESETS.has(preset)
   }
 }
 
@@ -469,10 +504,18 @@ export function apply(ctx, config = {}) {
     handler: createCommitCommandHandler(),
   })
 
+  // PROMPT_TEXT as a per-assembly callback (验证批次结论，§5-2): AssembleContext
+  // carries the assembling `agent` on every model step (dsh-agent injects
+  // `{ agent, scope: agent }` via assembleContextFor), so the section can hide
+  // itself from the four role presets exactly like team:policy does. Without
+  // this, the read-only analyst/tester/reviewer cold-start prompts each carry
+  // the orchestrator's commit/team/delegation rules they can never act on.
+  // Fail-open: an undeterminable preset (diagnostics, or a session with no
+  // recorded preset) keeps the text, matching the tool gate's direction.
   ctx.get('systemPrompt')?.section?.({
     name: 'devflow',
     order: 52,
-    text: PROMPT_TEXT,
+    text: ({ agent } = {}) => (ROLE_PRESETS.has(presetOfAgent(ctx, agent) ?? '') ? '' : PROMPT_TEXT),
   })
 
   ctx.get('skills')?.register?.({
@@ -486,9 +529,18 @@ export function apply(ctx, config = {}) {
 
   ctx.get('skills')?.register?.({
     name: 'devflow-team',
-    description: 'DevFlow 团队编排：先按需求判档（P0 直做/P1 只分析/P2 改+验/P3 标准/P4 全量），再分派角色，并定义各阶段交接契约。',
-    whenToUse: '只在用户显式发起多 agent 协作时（发送 /devflow-team 指令，或明确说要用多 agent/建卡）。用户只是给了需求而没显式发起时不要加载，直接在本会话完成需求。',
+    description: 'DevFlow 团队判档手册：判断一条需求该走哪一档（P0 直做/P1 只分析/P2 改+验/P3 标准/P4 全量），三种入口与各角色工具边界。',
+    whenToUse: '只在用户显式发起多 agent 协作时（发送 /devflow-team 指令，或明确说要用多 agent/建卡）判档使用。判档建卡后的派发、回填与返工口径见 devflow-team-dispatch skill。用户只是给了需求而没显式发起时不要加载，直接在本会话完成需求。',
     content: TEAM_SKILL_CONTENT,
+    source: 'runtime',
+    invocation: { modelInvocable: true, userInvocable: true },
+  })
+
+  ctx.get('skills')?.register?.({
+    name: 'devflow-team-dispatch',
+    description: 'DevFlow 派发手册（根卡主控用）：派发顺序、结论传递、record-external-outcome 回填、settle 兜底、返工四段模板与收尾口径。',
+    whenToUse: '在根卡会话里按流水线用 subagent 派发角色、回填子卡结论或处理返工时加载；判档与建卡见 devflow-team skill。',
+    content: TEAM_DISPATCH_CONTENT,
     source: 'runtime',
     invocation: { modelInvocable: true, userInvocable: true },
   })

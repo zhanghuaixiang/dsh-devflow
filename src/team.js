@@ -13,7 +13,10 @@ import { PLUGIN_VERSION } from './version.js'
  * subtasks itself), so a pinned permission would be display-only — and it would
  * have to lie, because the tester really does run a shell while a read-only pin
  * would suggest otherwise. The real boundary is which tool rows each preset
- * mounts, which is what `bounds` documents.
+ * mounts; since batch 3 the expected outputs and the boundary wording live in
+ * each role's persona (a subcard prompt carries only mission + budget), so the
+ * persona text and the mounted rows must stay in sync — presets.test.js guards
+ * that pairing.
  */
 export const TEAM_ROLES = [
   {
@@ -21,54 +24,34 @@ export const TEAM_ROLES = [
     label: '需求分析',
     mission: '把需求拆成可验收的条目，并找出真正要改的地方。',
     // Measured: this role spent 34 steps / 1.27M cache-read on a small
-    // requirement. The budget caps exploration that buys no extra conclusion.
-    budget: '工具调用预算 12 步以内：先用 grep/glob 定位 3-5 个关键符号，读到能下结论就停，不要通读整个文件树。',
-    outputs: [
-      '需求拆解：可验收的条目，每条一句话、能判断做完没有',
-      '受影响文件与模块：带仓库相对路径，说明为什么受影响的依据',
-      '风险与未知项：不确定的地方明确标成未知，不要猜成事实',
-      '验收标准：后续审核与测试要检查什么',
-    ],
-    bounds: '只读。不写文件、不执行命令、不提交 git。',
+    // requirement. The budget caps exploration that buys no extra conclusion,
+    // and anchoring on impact_analyze (when candidate files are already known)
+    // replaces 3-5 grep rounds with one engine call.
+    budget: '工具调用预算 12 步以内：需求或 notes 已给出候选文件时，先 impact_analyze({ targets: [...] }) 一次拿反向依赖与测试召回，再抽读 2-3 个 inferred 边核实；引擎不可用或结果为空时回退 grep/glob 定位 3-5 个关键符号。读到能下结论就停，不要通读整个文件树。',
+    // 产出（四段 + ≤800 字交接块，第 4 段为「测试要点」并引用引擎 testPoints）与
+    // 只读边界住在 devflow-analyst persona —— 这里不再复制一份。
   },
   {
     preset: 'devflow-developer',
     label: '代码开发',
     mission: '按需求分析的结论实现改动，并自己先验证一遍。',
-    budget: '工具调用预算 20 步以内：只读达成目标必需的代码，改完跑一次相关检查就收尾，不要顺手重构、不要全量跑测试套件。',
-    outputs: [
-      '改动文件清单：每个文件的仓库相对路径',
-      '每个文件改了什么，为什么这么改',
-      '验证命令与实际结果（贴关键输出，不要只说"通过"）',
-      '没做的部分及原因',
-    ],
-    bounds: '可以读写文件、执行命令；不要分派子 agent，不要提交 git。',
+    budget: '工具调用预算 20 步以内，按阶段推进：读 ≤5 步（可并行打包）、改 ≤8 步、冒烟验证 ≤3 步（构建/类型检查或直接相关的单测，完整测试套件由测试角色跑）；任一阶段用超即停并向主控说明。不要顺手重构。',
   },
   {
     preset: 'devflow-reviewer',
     label: '代码审核',
     mission: '审这次改动是否符合需求、是否引入风险。',
     budget: '工具调用预算 12 步以内：只读本次改动的文件与直接调用方，不要扩散到无关模块。',
-    outputs: [
-      '每条问题一行：文件路径:行号 — [严重度] 问题 — 建议',
-      '严重度只用 [阻断] / [重要] / [建议] 三档',
-      '最后一行给出结论：「通过」或「需修改」，二者只能选一个',
-    ],
-    bounds: '只读。不写文件、不执行命令。结论为「需修改」时把必须修的条目列全。',
   },
   {
     preset: 'devflow-tester',
     label: '代码测试',
-    mission: '真实执行测试，报告实际发生的通过/失败，而不是"应该没问题"；测试通过时顺带做一次轻量 diff 审核（契约变更、调用方遗漏、与仓库模式不一致），产出合并为「测试结果 + 审核问题清单」两段。',
-    budget: '工具调用预算 15 步以内：只跑与该改动直接相关的测试，不要跑整个仓库；轻量审核只读本次改动的文件与直接调用方，不另开探索。',
-    outputs: [
-      '执行的命令与实际结果：通过数量、失败数量、失败原因',
-      '覆盖面：正向路径 + 边界条件各覆盖了什么',
-      '无法自动化的项：手工复现步骤',
-      '失败时说明是断言不符还是环境问题',
-      '轻量审核问题清单（有才写）：每条一行 `文件路径:行号 — [严重度] 问题 — 建议`，严重度只用 [阻断] / [重要] / [建议]；最后一行给「通过」或「需修改」',
-    ],
-    bounds: '可以执行命令跑测试；不写文件、不改源码、不提交 git。审核只看不改：发现必须修的问题就列出来，不要自己动手修。',
+    mission: '真实执行测试，报告实际发生的通过/失败，而不是"应该没问题"。',
+    budget: '工具调用预算 15 步以内：先 impact_analyze 读 Git 工作区变更，拿 impact.mustRun 与 testPoints 作为选测试与设计用例的候选（引擎是静态召回，断言是否真能失败以你实际执行为准）；只跑与该改动直接相关的测试，不要跑整个仓库。',
+    // P2/P3 没有独立审核角色，测试角色顺带做轻量 diff 审核（批次 4 降级：≤3 步、
+    // 读 diff 与选测试并行一次两用）。P4 有独立 reviewer，这段不进子卡——两份
+    // 会话读同一个 diff 只会花两份钱。是否拼接由 subtaskPrompt 按档位决定。
+    lightReview: '轻量审核 ≤3 步：读一次 diff（与选测试并行，一次两用）+ 对直接调用方 grep 各 1-2 次，发现 1 条 [阻断] 即停，不要扩散探索；审核只看不改。产出并入测试报告：每条一行 `文件路径:行号 — [严重度] 问题 — 建议`，严重度只用 [阻断] / [重要] / [建议]，最后一行给「通过」或「需修改」。',
   },
 ]
 
@@ -209,39 +192,63 @@ function sessionIdOf(exec) {
 /**
  * Build one role card's prompt.
  *
+ * Since batch 3 the card prompt carries only what the card cannot get elsewhere:
+ * the role identity, its mission, the budget, the upstream conclusions, and — on
+ * pipelines without a dedicated reviewer — the tester's merged light-review
+ * terms. The requirement text itself and the expected-output checklist live in
+ * the persona presets; the orchestrator's dispatch prompt supplies the
+ * requirement and the upstream notes, so writing them onto the card duplicated
+ * the same text once per stage at creation time for text the cold session reads
+ * anyway at dispatch.
+ *
  * `notes` carries what earlier stages concluded. Passing it here instead of
  * making each stage re-read the requirement is the cheapest fixed cost in the
  * whole pipeline — a stage that has to rediscover context pays a cold session
  * for it.
+ *
+ * @param options.pipeline - resolved pipeline name; the tester's light-review
+ *   block is appended only when that pipeline has no `devflow-reviewer` stage
+ *   (P2/P3), never on P4 where an independent reviewer reads the same diff.
  */
-function subtaskPrompt(role, index, requirement, notes = '') {
-  return [
+function subtaskPrompt(role, index, { notes = '', pipeline = DEFAULT_PIPELINE } = {}) {
+  const lines = [
     `你是 DevFlow 团队的「${role.label}」角色（agent preset：${role.preset}）。`,
     '',
-    '需求原文：',
-    requirement,
-    notes ? `\n上一阶段的结论：\n${notes}` : '',
+    notes ? `上一阶段的结论：\n${notes}` : '',
     `本阶段（第 ${index} 阶段）：${role.mission}`,
     '',
     role.budget,
-    '',
-    '必须产出（结论先行：先给结论，再给依据；不要贴大段原文）：',
-    ...role.outputs.map((line, position) => `${position + 1}) ${line}`),
-    '',
-    `边界：${role.bounds}`,
-  ].filter(line => line !== '').join('\n')
+  ]
+  if (role.preset === 'devflow-tester' && !rolesForPipeline(pipeline).some(item => item.preset === 'devflow-reviewer')) {
+    lines.push('', role.lightReview)
+  }
+  return lines.filter(line => line !== '').join('\n')
 }
 
 /**
  * Build the root card's prompt for a given pipeline.
  *
+ * Since batch 3 the root prompt is the *card-specific* part of the orchestration
+ * only: the requirement, the subcard roster (each with its mission), the notes
+ * channel, and the per-pipeline differences. The rules identical for every
+ * pipeline — progress updates, splicing upstream conclusions into each dispatch,
+ * back-filling after each stage, the one-rework cap, the settle fallback, the
+ * closing impact_analyze rule — live once in the `liangshen` persona
+ * (cordis.patch.yml); duplicating them here restated the same dozen lines on
+ * every card tree the plugin ever built.
+ *
  * `P0` is special-cased: it builds no cards, so the root prompt must say "do it
  * yourself" rather than describe a dispatch that has nothing to dispatch.
  */
-function rootPrompt(requirement, subtitle, { pipeline = DEFAULT_PIPELINE, roles = TEAM_ROLES, notes = '' } = {}) {
+function rootPrompt(requirement, subtitle, { pipeline = DEFAULT_PIPELINE, roles, notes = '' } = {}) {
   const chosen = resolvePipeline(pipeline)
   const name = chosen.name ?? DEFAULT_PIPELINE
   const pipelineLabel = chosen.pipeline?.label ?? TEAM_PIPELINES[DEFAULT_PIPELINE].label
+  // Roles must match the pipeline: a caller that passes `pipeline` but omits
+  // `roles` must not silently get the four-role default — that produced a
+  // prompt naming "P2 改+验" alongside a four-stage list the tree does not
+  // have. Deriving from the resolved pipeline keeps the two consistent.
+  roles = roles ?? rolesForPipeline(name)
 
   if (roles.length === 0) {
     return [
@@ -258,7 +265,7 @@ function rootPrompt(requirement, subtitle, { pipeline = DEFAULT_PIPELINE, roles 
   }
 
   const list = roles.map(role => `- ${role.label}（${role.preset}）：${role.mission}`)
-  // The rework instruction only makes sense when there is a developer stage to
+  // The rework-gate wording only makes sense when there is a developer stage to
   // send work back to — a P1 analysis has nothing to redo, and naming a stage
   // that does not exist invites the orchestrator to dispatch it anyway.
   const hasDeveloper = roles.some(role => role.preset === 'devflow-developer')
@@ -272,25 +279,22 @@ function rootPrompt(requirement, subtitle, { pipeline = DEFAULT_PIPELINE, roles 
   // light review; the rework gate then reads the tester's review verdict, so the
   // instruction must not name a reviewer stage that does not exist.
   const mergedReview = hasDeveloper && hasVerifier && !parallelPair
+  // 档位差异点 only — the generic dispatch/back-fill/rework/settle rules moved
+  // to the persona, so what remains is how *this* pipeline differs from it.
   const steps = [
-    `1. 分派前先加载 devflow-team skill；再用 task_board_get 读取这 ${roles.length} 张子卡，拿到它的 mode 与 prompt。`,
-    '2. **每个阶段派发前，用一句话向用户播报进度**（例如「正在派发开发阶段 →」）；子 agent 完成后立刻播报该阶段结论要点。用户要随时知道推进到哪一步，不能全程静默直到收尾。',
-    '3. 用 subagent 按依赖顺序派发：agent_preset 取子卡的 mode。**上一阶段的结论必须原样拼进子 agent 的 prompt**；确实无上游结论时才允许省略，并写明「无上游结论」。子卡 prompt 已带建卡时的 notes，拼接的结论与它重复时只保留最新一份。',
+    `用 task_board_get 读取这 ${roles.length} 张子卡，拿到每张卡的 mode 与 prompt；派发时 agent_preset 取子卡的 mode，需求原文与上游结论由你在 dispatch prompt 里带入（子卡上没有需求原文）。`,
     parallelPair
-      ? '4. 代码审核与代码测试互不依赖：拿到开发结论后**同时派发**这两个子 agent（并行两个 subagent 调用）。并行只约束派发：每段结果出来就立刻回填，不必等另一段。'
+      ? '档位差异点：代码审核与代码测试互不依赖，拿到开发结论后**同时派发**这两个子 agent（并行两个 subagent 调用）。并行只约束派发：两个完成通知先后到达时，先到的先回填并播报，不等另一段。'
       : '',
-    '5. 每段结束先回填该段结论再派发下一段，不要攒到最后。',
     hasDeveloper && hasVerifier
       ? (mergedReview
-        ? '6. 测试阶段的产出含「测试结果 + 轻量审核问题清单」两段：测试失败**或**审核结论为「需修改」时都退回 devflow-developer，**同一阶段最多返工 1 轮**，第 2 轮仍不通过就停下向用户汇报，不要继续循环。'
-        : '6. 审核结论「需修改」或测试失败时退回 devflow-developer：**同一阶段最多返工 1 轮**，第 2 轮仍不通过就停下向用户汇报，不要继续循环。')
+        ? '档位差异点：测试阶段的产出含「测试结果 + 轻量审核问题清单」两段，测试失败**或**审核结论为「需修改」时都退回开发阶段。'
+        : '档位差异点：审核结论「需修改」或测试失败时退回开发阶段。')
       : '',
-    '7. 全部结束后用 task_board_manage({ action: \'record-external-outcome\', taskId, result, initiatedBy, summary }) 逐张回填子卡结论，回填要在本次执行结束前做完。',
   ]
   if (roles.length === 1) {
     steps.push('本流水线只有「' + roles[0].label + '」一个阶段：拿到结论就收尾，不要自行加开发或测试阶段——需要动手时先向用户确认。')
   }
-  steps.push('收尾汇报：只有本次**确实改动了代码**（子卡回填的 summary 里有改过的文件路径）时，才用 impact_analyze 汇报影响范围与测试点（精简格式）；没有落盘改动就直接汇总各阶段结论，不要调用 impact_analyze。')
 
   return [
     '需求原文：',
@@ -303,7 +307,7 @@ function rootPrompt(requirement, subtitle, { pipeline = DEFAULT_PIPELINE, roles 
     notes ? `\n上一阶段的结论：\n${notes}` : '',
     '',
     '执行要求：',
-    ...steps.filter(line => line !== '').map((line, index) => line.replace(/^\d+\./, `${index + 1}.`)),
+    ...steps.filter(line => line !== '').map((line, index) => `${index + 1}. ${line}`),
   ].filter(line => line !== '').join('\n')
 }
 
@@ -508,11 +512,18 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
 
       const tasks = []
       if (roles.length > 0) {
+        // Idempotent rebuild (batch 4): if a previous attempt already raised
+        // part of the tree under THIS root (a retried devflow_team call, or a
+        // caller re-running after a refusal), those cards are reused rather
+        // than duplicated. Fresh roots have no children, so this costs nothing
+        // on the happy path.
+        const existingChildren = (snapshot?.tasks ?? []).filter(task => task?.parentId === rootTaskId)
         try {
-          createTeamSubtasks(board, { rootId: rootTaskId, title, requirement, initiator, roles, notes, tasks })
+          createTeamSubtasks(board, { rootId: rootTaskId, title, initiator, roles, notes, pipeline, tasks, existingTasks: existingChildren })
         } catch (error) {
+          markRootFailed(board, rootTaskId, initiator)
           return {
-            ...failed('board-refused', error?.message ?? String(error)),
+            ...failed('board-refused', `${error?.message ?? String(error)}。已建成的子卡保留在看板上（本次建卡幂等：下次展开同一根卡时会复用它们，不会产生重复卡）。`),
             rootTaskId,
             rootTitle: title,
             tasks,
@@ -577,11 +588,15 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
       try {
         apply({ kind: 'run', taskId: rootTaskId })
       } catch (error) {
+        // The tree exists but nothing will run it — a root left `todo` here
+        // reads as fresh work. Failed is the honest column, and the caller can
+        // retry the run from the board.
+        markRootFailed(board, rootTaskId, initiator)
         return {
           ...base,
           ok: false,
           reason: 'run-refused',
-          message: `建卡成功但启动失败：${error?.message ?? error}`,
+          message: `建卡成功但启动失败：${error?.message ?? error}。子卡已建好，可在看板上手动运行根卡（已有子卡不会被重复建）。`,
         }
       }
       return { ...base, started: true, reason: 'started', message: '' }
@@ -670,8 +685,8 @@ export function teamTitleOf(text) {
 }
 
 /** Build the prompt one role card carries. Shared with the board entry. */
-export function teamSubtaskPrompt(role, index, requirement, notes) {
-  return subtaskPrompt(role, index, requirement, notes)
+export function teamSubtaskPrompt(role, index, options) {
+  return subtaskPrompt(role, index, options)
 }
 
 /** Build the root card's prompt. Shared with the board entry. */
@@ -685,28 +700,74 @@ export function teamSubtaskList(tasks) {
 }
 
 /**
- * Create the four role subtasks under one root card.
+ * Mark a root card failed so the board does not show a half-raised tree as
+ * healthy. Best-effort: a refused status write must never mask the real error
+ * that got us here.
+ */
+function markRootFailed(board, rootTaskId, initiator) {
+  try {
+    board.apply(randomUUID(), { kind: 'update', taskId: rootTaskId, patch: { status: 'failed' } }, initiator)
+  } catch {
+    /* the board may refuse status patches; the failure is already reported */
+  }
+}
+
+/**
+ * Create the role subtasks under one root card, idempotently.
  *
  * Shared by `devflow_team` (chat entry) and the board entry, so both paths build
  * an identical tree: same presets, same order, same prompts, same labels. A card
  * built by either path dispatches identically, and the board entry recognises a
  * chat-built tree by those labels instead of raising a second one.
  *
+ * Idempotent by role label (batch 4): before creating, the root's existing
+ * children are matched against the pipeline's role labels. A card already
+ * carrying a role's tag is reused, not rebuilt — so a retry after a partial
+ * failure continues the half-built tree instead of raising a duplicate forest,
+ * and the same role can never exist twice under one root. Roles whose card is
+ * missing are still appended in dependency order, and the caller's `tasks`
+ * array ends up holding the full roster either way.
+ *
  * Goes through the raw `apply` door rather than the extension `tasks.create`
  * face, because that face drops `tags` (which the role cards are recognised by)
  * and `applyCardDefaults`.
  *
  * @param board - the task board service.
- * @param target - object holding `rootId`, `title`, `requirement`, `initiator`
+ * @param target - object holding `rootId`, `title`, `initiator`
  *   (the DSH session recorded on each card, so the tree inherits its workspace),
- *   and the `tasks` array the created cards are appended to. Appending as it goes
+ *   `notes` (upstream conclusions written onto every card), `pipeline` (decides
+ *   whether the tester card carries the merged light-review block), and the
+ *   `tasks` array the created cards are appended to. Appending as it goes
  *   is deliberate: when a later stage is refused the caller still knows exactly
  *   which cards exist, instead of reporting an empty tree over a partial one.
  * @returns the same `tasks` array, filled in dependency order.
  */
-export function createTeamSubtasks(board, { rootId, title, requirement, initiator, roles = TEAM_ROLES, notes = '', tasks = [] }) {
+export function createTeamSubtasks(board, { rootId, title, initiator, roles = TEAM_ROLES, notes = '', pipeline = DEFAULT_PIPELINE, tasks = [], existingTasks = [] }) {
+  // Cards already under the root, matched by role tag. Both entry points tag a
+  // role card with exactly `role.label` (trimmed to the 32-char tag cap), so the
+  // tag is the identity — not the title, which carries the requirement suffix.
+  const existing = new Map()
+  for (const task of existingTasks) {
+    const tags = Array.isArray(task?.tags) ? task.tags : []
+    for (const role of roles) {
+      if (tags.some(tag => tag?.name === trimTo(role.label, 32))) {
+        existing.set(role.preset, task)
+        break
+      }
+    }
+  }
+
   for (const [index, role] of roles.entries()) {
     const cardTitle = trimTo(`${role.label} · ${title}`, 80)
+    const reused = existing.get(role.preset)
+    if (reused?.id) {
+      // Half-built tree: keep the card the board already confirmed instead of
+      // paying for a duplicate. Its prompt may be stale (built by an older
+      // version), but the orchestrator reads it via task_board_get and the
+      // dispatch prompt carries the conclusions anyway.
+      tasks.push({ preset: role.preset, label: role.label, taskId: reused.id, title: reused.title ?? cardTitle, reused: true })
+      continue
+    }
     const taskId = randomUUID()
     let snapshot
     try {
@@ -716,7 +777,7 @@ export function createTeamSubtasks(board, { rootId, title, requirement, initiato
         input: {
           title: cardTitle,
           description: role.mission,
-          prompt: subtaskPrompt(role, index + 1, requirement, notes),
+          prompt: subtaskPrompt(role, index + 1, { notes, pipeline }),
           parentId: rootId,
           mode: role.preset,
           tags: [{ name: trimTo(role.label, 32) }],

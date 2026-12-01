@@ -149,8 +149,17 @@ test('index 注册 /devflow-review 与 /devflow_commit，并注册三个工具',
   const commit = commands.find(command => command.name === 'devflow_commit')
   assert.ok(commit)
   assert.match(commit.input.hint, /需求开发/)
-  assert.deepEqual(skills.map(skill => skill.name).sort(), ['devflow-review', 'devflow-team'])
+  // 批次 3（B9）：团队手册拆成判档（devflow-team）与派发（devflow-team-dispatch）两个 skill
+  assert.deepEqual(skills.map(skill => skill.name).sort(), ['devflow-review', 'devflow-team', 'devflow-team-dispatch'])
   assert.ok(skills.every(skill => skill.source === 'runtime'))
+  const dispatch = skills.find(skill => skill.name === 'devflow-team-dispatch')
+  assert.ok(dispatch, '应注册 devflow-team-dispatch skill')
+  assert.match(dispatch.content, /record-external-outcome/, '派发手册应含回填动作')
+  assert.match(dispatch.content, /send_message 续聊/, '派发手册应含暖会话返工')
+  // 批次 4：派发手册带回填两条固定约定与失控止损
+  assert.match(dispatch.content, /轮次：/, '派发手册应写明回填 summary 固定带轮次字段')
+  assert.match(dispatch.content, /git status/, '派发手册应写明回填前核对工作区变更')
+  assert.match(dispatch.content, /1\.5 倍/, '派发手册应写明超预算 1.5 倍才可 interrupt')
 })
 
 test('devflow_commit 与 devflow_team 带 when 门控，impact_analyze 不门控', () => {
@@ -277,4 +286,52 @@ test('系统提示写明多 agent 协作只由 /devflow-team 触发', () => {
   }, {})
   assert.match(tools.get('devflow_team').tool.description, /只在用户显式发起/)
   assert.match(tools.get('devflow_team').tool.description, /\/devflow-team/)
+})
+
+test('devflow prompt section 按 preset 收敛：角色预设得到空文本（验证批次 §5-2）', () => {
+  const sections = new Map()
+  const selected = new Map([
+    ['orchestrator', 'liangshen'],
+    ['analyst', 'devflow-analyst'],
+    ['developer', 'devflow-developer'],
+    ['reviewer', 'devflow-reviewer'],
+    ['tester', 'devflow-tester'],
+    ['plain', 'standard'],
+    ['legacy', null],
+  ])
+  apply({
+    tools: { register: () => {} },
+    get: name => {
+      if (name === 'systemPrompt') return { section: section => sections.set(section.name, section) }
+      if (name === 'agentPresets') return { presetForSession: session => selected.get(session.id) }
+      return undefined
+    },
+  }, {})
+  const section = sections.get('devflow')
+  assert.ok(section, 'devflow prompt section should register')
+  assert.equal(section.order, 52)
+  assert.equal(typeof section.text, 'function', 'text must be a per-assembly callback')
+  // 角色预设：空文本（不付编排规则的成本）
+  for (const id of ['analyst', 'developer', 'reviewer', 'tester']) {
+    assert.equal(section.text({ agent: { session: { id } } }), '', `${selected.get(id)} must not receive PROMPT_TEXT`)
+  }
+  // 主控与普通会话：完整文本
+  assert.equal(section.text({ agent: { session: { id: 'orchestrator' } } }).length > 100, true, 'orchestrator keeps PROMPT_TEXT')
+  assert.equal(section.text({ agent: { session: { id: 'plain' } } }).length > 100, true, 'standard sessions keep PROMPT_TEXT')
+  assert.equal(section.text({ agent: { session: { id: 'legacy' } } }).length > 100, true, 'preset-free sessions keep PROMPT_TEXT (fail-open)')
+})
+
+test('devflow prompt section 查不到预设时保持文本（fail-open）', () => {
+  const sections = new Map()
+  apply({
+    tools: { register: () => {} },
+    get: name => {
+      if (name === 'systemPrompt') return { section: section => sections.set(section.name, section) }
+      // agentPresets 服务缺失 → presetOfAgent 返回 undefined → 保留文本
+      return undefined
+    },
+  }, {})
+  const section = sections.get('devflow')
+  assert.equal(section.text({ agent: { session: { id: 's1' } } }).length > 100, true)
+  assert.equal(section.text({ agent: undefined }).length > 100, true)
 })

@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveConfig } from '../src/config.js'
 import { analyzeProject, makeSnapshot } from '../src/analyze.js'
-import { buildTestPoints, validateTestPoints } from '../src/testpoints.js'
+import { buildTestPoints, buildValidatedTestPoints, validateTestPoints } from '../src/testpoints.js'
 import { filterWorkspaceFiles } from '../src/paths.js'
 
 const fixture = fileURLToPath(new URL('./fixture/', import.meta.url))
@@ -92,4 +92,56 @@ test('测试点校验：重复项 warning，超过上限 error', async () => {
     root: fixture,
   })
   assert.equal(many.valid, false)
+})
+
+test('buildValidatedTestPoints：空集直接返回、有效时归一化、无效时整体清空并带错误', async () => {
+  const tmp = await mkdtemp(join(tmpdir(), 'impact-testpoints-'))
+  const project = join(tmp, 'project')
+  await cp(fixture, project, { recursive: true })
+  const { report } = await analyzeProject({
+    root: project,
+    changed: ['src/components/Button.vue'],
+    cacheDir: join(tmp, 'cache'),
+  })
+
+  // 空集分支：报告推导不出任何测试点（无 impact/契约/缺口）时不进校验、无错误。
+  const bareReport = {
+    changed: [],
+    deleted: [],
+    contracts: [],
+    questions: [],
+    risk: { level: 'low', rules: [] },
+    impact: {
+      direct: [],
+      transitive: [],
+      barrels: [],
+      styleConsumers: [],
+      contracts: [],
+      tests: { mustRun: [], shouldRun: [], gaps: [] },
+    },
+  }
+  const empty = await buildValidatedTestPoints(bareReport, project)
+  assert.deepEqual(empty, { testPoints: [], errors: [] })
+
+  // 有效报告：静态生成的测试点通过自校验，返回归一化结果、无错误。
+  const ok = await buildValidatedTestPoints(report, project)
+  assert.ok(ok.testPoints.length > 0, 'fixture 应能生成测试点')
+  assert.deepEqual(ok.errors, [])
+  for (const point of ok.testPoints) {
+    assert.ok(point.title && point.evidence?.length, JSON.stringify(point))
+  }
+
+  // 校验失败分支：证据指向不存在的文件 → 整体清空并携带错误清单。
+  // buildValidatedTestPoints 自己跑 buildTestPoints，不看 report.testPoints；
+  // 要让它产出无效点，需把报告里的证据来源（changed）替换成不存在的文件，
+  // 生成的回归点 evidence 就会指向缺失文件，从而触发校验失败分支。
+  const broken = structuredClone(report)
+  broken.changed = ['src/does-not-exist.js']
+  broken.impact.direct = []
+  broken.impact.tests.gaps = []
+  const invalid = await buildValidatedTestPoints(broken, project)
+  assert.deepEqual(invalid.testPoints, [])
+  assert.ok(invalid.errors.length > 0, JSON.stringify(invalid))
+
+  await rm(tmp, { recursive: true, force: true })
 })
