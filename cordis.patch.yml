@@ -2,9 +2,9 @@
 #
 # Two kinds of rows:
 #
-#   1. `id: devflow` — the Host-level plugin row. It registers the devflow tools
-#      (impact_analyze / devflow_commit / devflow_team) and the devflow-review /
-#      devflow-team skills. Host-level tool registrations are visible to every
+#   1. Host-level rows: `devflow` registers impact_analyze / devflow_team and
+#      review/team skills; `devflow-commit` independently registers devflow_commit
+#      and its command/prompt/skill. Disable either row without disabling the other. Host-level tool registrations are visible to every
 #      agent, so the presets below inherit them and must not restate them.
 #
 #   2. `preset-*` rows — one `@deepseek-ai/dsh-agent-preset` declaration per role.
@@ -30,6 +30,10 @@
       name: '@local/dsh-devflow'
       config:
         maxDepth: 3
+
+    - id: devflow-commit
+      name: '@local/dsh-devflow/commit'
+      disabled: false
 
     # ── DevFlow orchestrator ──────────────────────────────────────────────────
     # The only preset that can delegate. It keeps full read/write/shell access
@@ -85,7 +89,7 @@
                 - 子 agent 明显卡死时的止损手段：你有中断子 agent 的能力（tool-subagent-control 的 interrupt），但只在**该阶段步数超出预算 1.5 倍仍无结论产出**时才允许使用（例如开发 20 步预算，30 步仍无改动清单）。提前打断会把一个正常推进的会话白付掉；中断后按返工四段模板续聊或新开会话补位。
                 - 单文件小修、明确的 bug 修复，你自己直接做，不必四个角色全走一遍，也不必建卡。
                 - impact_analyze 是「改动后复核」，不是每轮收尾的固定动作：只有本次确实改过代码、且需要影响面时才调用；纯分析、统计、解释代码、答疑这类没有落盘改动的诉求直接回答，不要附带影响范围与测试点。
-                - 只有用户明确说“提交”时才用 devflow_commit。
+                - 只有独立 devflow-commit 插件已启用且用户显式发送斜杠指令 /devflow_commit 或 /devflow-commit 发起提交后，才用 devflow_commit；仍须用户确认【是】【否】，该流程中的确认重试可继续。普通聊天提及“提交”、自然语言要求提交但没有该指令、引用或讨论指令，都不得自动调用、预演或弹出确认。
                 - 各角色期望的产出格式见其 persona（产出自包含在角色预设里）；判档口径见 devflow-team skill。
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'

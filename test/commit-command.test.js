@@ -1,8 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { createCommitCommandHandler, createReviewCommandHandler, createTeamCommandHandler, parseCommitInvocation, parseTeamInvocation } from '../src/commands.js'
 import { formatCommitMessage } from '../src/changes/commit.js'
-import { apply } from '../index.js'
+import { apply as applyMain } from '../index.js'
+import { apply as applyCommit } from '../commit-plugin.js'
+
+// Mirror the two independent Host rows declared by the bundle.
+function apply(ctx, config = {}) {
+  applyMain(ctx, config)
+  applyCommit(ctx, config)
+}
 
 test('解析中文粘连形式：需求开发BASE3.2.1', () => {
   assert.deepEqual(parseCommitInvocation('需求开发BASE3.2.1'), {
@@ -150,7 +158,7 @@ test('index 注册 /devflow-review 与 /devflow_commit，并注册三个工具',
   assert.ok(commit)
   assert.match(commit.input.hint, /需求开发/)
   // 批次 3（B9）：团队手册拆成判档（devflow-team）与派发（devflow-team-dispatch）两个 skill
-  assert.deepEqual(skills.map(skill => skill.name).sort(), ['devflow-review', 'devflow-team', 'devflow-team-dispatch'])
+  assert.deepEqual(skills.map(skill => skill.name).sort(), ['devflow-commit', 'devflow-review', 'devflow-team', 'devflow-team-dispatch'])
   assert.ok(skills.every(skill => skill.source === 'runtime'))
   const dispatch = skills.find(skill => skill.name === 'devflow-team-dispatch')
   assert.ok(dispatch, '应注册 devflow-team-dispatch skill')
@@ -334,4 +342,110 @@ test('devflow prompt section 查不到预设时保持文本（fail-open）', () 
   const section = sections.get('devflow')
   assert.equal(section.text({ agent: { session: { id: 's1' } } }).length > 100, true)
   assert.equal(section.text({ agent: undefined }).length > 100, true)
+})
+
+function registrationContext() {
+  const tools = new Map()
+  const commands = new Map()
+  const skills = new Map()
+  const sections = new Map()
+  const context = {
+    tools: { register: (tool, options) => tools.set(tool.name, { tool, options }) },
+    get: name => {
+      if (name === 'commands') return { register: row => commands.set(row.name, row) }
+      if (name === 'skills') return { register: row => skills.set(row.name, row) }
+      if (name === 'systemPrompt') return { section: row => sections.set(row.name, row) }
+      return undefined
+    },
+  }
+  return { context, tools, commands, skills, sections }
+}
+
+test('关闭独立提交插件不影响 impact/team，也不残留提交注册', () => {
+  const { context, tools, commands, skills, sections } = registrationContext()
+  applyMain(context)
+  applyCommit(context, { enabled: false })
+  assert.deepEqual([...tools.keys()].sort(), ['devflow_team', 'impact_analyze'])
+  assert.deepEqual([...commands.keys()].sort(), ['devflow-review', 'devflow-team'])
+  assert.equal(skills.has('devflow-commit'), false)
+  assert.equal(sections.has('devflow-commit'), false)
+  assert.doesNotMatch(sections.get('devflow').text(), /devflow_commit/)
+})
+
+test('主插件关闭时提交插件仍能独立注册且保留角色门控', () => {
+  const { context, tools, commands, skills, sections } = registrationContext()
+  applyMain(context, { enabled: false })
+  applyCommit(context)
+  assert.deepEqual([...tools.keys()], ['devflow_commit'])
+  assert.deepEqual([...commands.keys()], ['devflow_commit'])
+  assert.deepEqual([...skills.keys()], ['devflow-commit'])
+  assert.deepEqual([...sections.keys()], ['devflow-commit'])
+  assert.match(sections.get('devflow-commit').text(), /只有用户显式发送斜杠指令/)
+  context.get = name => name === 'agentPresets'
+    ? { presetForSession: session => session.id }
+    : undefined
+  for (const id of ['devflow-analyst', 'devflow-developer', 'devflow-reviewer', 'devflow-tester']) {
+    const agent = { session: { id } }
+    assert.equal(tools.get('devflow_commit').options.when({ agent }), false)
+    assert.equal(sections.get('devflow-commit').text({ agent }), '')
+  }
+})
+
+test('提交入口提示统一限定为显式斜杠指令，不接受自然语言提交', () => {
+  const { context, tools, skills, sections } = registrationContext()
+  apply(context)
+  const commit = skills.get('devflow-commit')
+  const texts = [
+    tools.get('devflow_commit').tool.description,
+    commit.whenToUse,
+    commit.content,
+    sections.get('devflow-commit').text(),
+    skills.get('devflow-team-dispatch').content,
+    skills.get('devflow-review').content,
+    readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8'),
+    readFileSync(new URL('../README.md', import.meta.url), 'utf8'),
+  ]
+  for (const text of texts) {
+    assert.match(text, /显式发送.*斜杠指令|显式发送斜杠指令/)
+    assert.match(text, /\/devflow_commit/)
+    assert.match(text, /\/devflow-commit/)
+    assert.match(text, /普通聊天提及“提交”/)
+    assert.match(text, /自然语言要求提交但没有/)
+    assert.match(text, /确认重试/)
+    assert.doesNotMatch(text, /用户明确要求提交时|用户明确说“提交”|用户明确要求"提交"/)
+  }
+})
+
+test('普通聊天提及提交或自然语言请求没有指令时不注入提交提示', async () => {
+  for (const rawInput of ['提交', '这个提交按钮怎么改', '请提交当前改动', '请提交 feature BASE3.2.1', '这里讨论 /devflow-commit feature BASE3.2.1 的用法']) {
+    const messages = []
+    const result = await createCommitCommandHandler()({ rawInput, agent: { steer: message => messages.push(message) } })
+    assert.equal(result.kind, 'error', rawInput)
+    assert.equal(messages.length, 0, rawInput)
+  }
+})
+
+test('显式下划线与连字符指令注入提示并保留确认及回退流程', async () => {
+  for (const prefix of ['/devflow_commit', '/devflow-commit']) {
+    const messages = []
+    const result = await createCommitCommandHandler()({
+      rawInput: `${prefix} feature BASE3.2.1 新增分页`,
+      agent: { steer: message => messages.push(message) },
+    })
+    assert.equal(result.kind, 'success')
+    assert.equal(messages.length, 1)
+    const text = messages[0].content[0].text
+    assert.match(text, /显式斜杠指令/)
+    assert.match(text, /不要传 confirmed:true/)
+    assert.match(text, /needsConfirmation/)
+    assert.match(text, /仅用户选择【是】后带 confirmed:true 重试/)
+    assert.match(text, /选择【否】则结束本次提交/)
+  }
+})
+
+test('两个插件均关闭时不注册任何功能', () => {
+  const { context, tools, commands, skills, sections } = registrationContext()
+  applyMain(context, { enabled: false })
+  applyCommit(context, { enabled: false })
+  for (const registry of [tools, commands, skills, sections]) assert.equal(registry.size, 0)
 })

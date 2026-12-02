@@ -1,5 +1,5 @@
-import { createCommitTool, createImpactTool } from './src/tool.js'
-import { createCommitCommandHandler, createReviewCommandHandler, createTeamCommandHandler } from './src/commands.js'
+import { createImpactTool } from './src/tool.js'
+import { createReviewCommandHandler, createTeamCommandHandler } from './src/commands.js'
 import { createTeamEntryTool } from './src/team.js'
 import { createBoardEntryExtension } from './src/board-entry.js'
 import { resolveConfig } from './src/config.js'
@@ -27,11 +27,7 @@ const PROMPT_TEXT = [
   '',
   '多条之间用 --- 分隔。',
   '不确定项用一两句话说明，不要当作事实。',
-  '只有用户明确要求"提交"时才调用 devflow_commit；缺少提交类型（feature/change/bugfix）或需求编号时先询问。',
-  '提交前工具会弹出【是】【否】确认；若返回 needsConfirmation，用 ask_user_question 提供【是】【否】，用户选【是】后才带 confirmed:true 重新调用。',
   '用户发送 /devflow-review 时，先确认工作区确有未提交代码改动，再调用 impact_analyze 并按精简格式汇报；若无改动，直接说明没有可分析对象，不要硬跑。',
-  '用户发送 /devflow_commit ... 时，按命令注入的提示先总结变更，再调用 devflow_commit；仍需用户确认【是】【否】。',
-  'devflow_commit 返回冲突时，rebase 现场会保留；由你解决冲突（编辑 → git add → git rebase --continue），并把提交信息与处理状态如实告诉用户。',
   '多 agent 协作（devflow_team 建卡）只在用户显式发送 /devflow-team 指令时触发；不要因为用户给了需求就自动建卡。',
   '用户直接给需求而没发 /devflow-team 时，你在本会话直接完成；单文件小改更是如此。发现改动量很大需要协作时，可以问一句「要不要用 /devflow-team 走多 agent 协作」，由用户决定。',
   '用户发送 /devflow-team 时：先按 devflow-team skill 判档（指令可带 P0-P4 显式指定，省略时默认 P2 改+验），再调 devflow_team；P0 直做不建子卡。',
@@ -250,7 +246,7 @@ P2/P3（子卡 prompt 带「轻量审核」段）时另含审核问题清单：�
 
 P1 只分析流水线默认就属于第二种，它的产出是结论本身，不是影响面报告。
 每一段都会真实计费，不要为了「走完流程」而补跑没建的阶段。
-用户明确要求提交时，才调用 \`devflow_commit\`（需要 type 与需求编号，并让用户确认【是】【否】）。`
+只有独立 devflow-commit 插件已启用且用户显式发送斜杠指令 \`/devflow_commit\` 或 \`/devflow-commit\` 发起提交后，才调用 \`devflow_commit\`（需要 type 与需求编号，并让用户确认【是】【否】；该流程中的确认重试可继续）。普通聊天提及“提交”、自然语言要求提交但没有该指令、引用或讨论指令，都不得自动调用、预演或弹出确认。`
 
 const SKILL_CONTENT = `# DevFlow 汇报手册
 
@@ -302,31 +298,8 @@ impact_analyze 一次调用返回：
 5. 若用户要求补充测试场景，基于已有证据扩写，不要编造文件或行号。
 6. 明确说明：这是静态召回，不是"已证明安全"；不确定项要如实保留。
 
-## 斜杠命令
+提交功能由独立的 devflow-commit 插件提供；只有该插件已启用且用户显式发送斜杠指令 \`/devflow_commit\` 或 \`/devflow-commit\` 发起提交后，才使用 devflow_commit（包括该流程中的确认重试）。普通聊天提及“提交”、自然语言要求提交但没有该指令、引用或讨论指令，都不得自动调用、预演或弹出确认。`
 
-用户可能发送：
-
-- \`/devflow_commit 需求开发BASE3.2.1\`
-- \`/devflow_commit 需求变更 BASE3.1.1\`
-- \`/devflow_commit feature BASE3.2.1\`
-- \`/devflow_commit feature BASE3.2.1 摘要\`
-- \`/devflow-review\`：分析当前变更的影响范围与测试点。
-
-插件会把"总结变更 + 调用 devflow_commit"的提示注入当前会话。按提示执行：先读当前变更总结要点，再调用工具；仍然必须让用户确认【是】【否】。
-
-## 提交
-
-用户明确要求提交时，调用 devflow_commit：
-
-- 必须提供 type：feature（需求开发）/ change（需求修改）/ bugfix（缺陷修复）与需求编号 id；
-- 省略 summary 时工具会自动总结改动；
-- 提交信息格式：\`<type>#<id> <summary>\`；
-- 工具会先弹出【是】【否】确认，只有选【是】才提交；
-- 若返回 needsConfirmation，用 ask_user_question 提供【是】【否】，选【是】后带 confirmed:true 重试；
-- 默认先 fetch，本地提交后 pull --rebase；可选 push；
-- 发生冲突时工具保留 rebase 现场并返回冲突文件；由你解决冲突（编辑 → git add → git rebase --continue），不要直接 abort，除非用户要求；
-- 提交信息会在返回的 \`commit.message\` 与文本中给出，汇报时要原样告诉用户；
-- 不确定时先用 dryRun=true 预览提交信息。`
 
 // Role presets from cordis.patch.yml. They are coordination boundaries, not a
 // sandbox: this gate only controls which tools are *visible*, and the real
@@ -376,7 +349,7 @@ function presetOfAgent(ctx, agent) {
  * Fail-open on purpose — an undeterminable preset (undefined) keeps the tool
  * visible, so ordinary `standard` sessions never lose it.
  */
-function hideInRolePresets(ctx) {
+export function hideInRolePresets(ctx) {
   return ({ agent }) => {
     const preset = presetOfAgent(ctx, agent)
     return preset === undefined || !ROLE_PRESETS.has(preset)
@@ -446,16 +419,8 @@ function boardResolver(ctx) {
   return () => captured ?? read()
 }
 
-export function apply(ctx, config = {}) {
-  const cfg = resolveConfig(config)
-  if (!cfg.enabled) return
-
-  // Unknown-tool guard (batch 6): deny an unresolvable tool_call name in
-  // `tools/pre-execute` with corrective feedback instead of letting it die at
-  // dispatch as a bare `Error: unknown tool "..."`. Fail-open by construction.
-  registerUnknownToolGuard(ctx)
-
-  const getRoot = exec => {
+export function createRootResolver(ctx) {
+  return exec => {
     const session = exec?.agent?.session
     const workingDirectory = ctx.get('workingDirectory')
     if (session && workingDirectory?.get) {
@@ -473,11 +438,20 @@ export function apply(ctx, config = {}) {
     }
     return fallback
   }
+}
+
+export function apply(ctx, config = {}) {
+  const cfg = resolveConfig(config)
+  if (!cfg.enabled) return
+
+  // Unknown-tool guard (batch 6): deny an unresolvable tool_call name in
+  // `tools/pre-execute` with corrective feedback instead of letting it die at
+  // dispatch as a bare `Error: unknown tool "..."`. Fail-open by construction.
+  registerUnknownToolGuard(ctx)
+
+  const getRoot = createRootResolver(ctx)
 
   ctx.tools.register(createImpactTool({ config: cfg, getRoot }))
-  const userQuestions = ctx.get('userQuestions')
-  const askUser = userQuestions?.ask ? request => userQuestions.ask(request) : undefined
-  ctx.tools.register(createCommitTool({ config: cfg, getRoot, askUser }), { when: hideInRolePresets(ctx) })
   ctx.tools.register(createTeamEntryTool({
     getBoard: boardResolver(ctx),
     getPresets: () => {
@@ -503,12 +477,6 @@ export function apply(ctx, config = {}) {
     description: '分析当前变更的影响范围与测试点：/devflow-review',
     input: { hint: '[文件或说明]' },
     handler: createReviewCommandHandler(),
-  })
-  commands?.register?.({
-    name: 'devflow_commit',
-    description: '总结当前变更并提交：/devflow_commit 需求开发BASE3.2.1、/devflow_commit 需求变更 BASE3.1.1 或 /devflow_commit feature BASE3.2.1',
-    input: { hint: '需求开发BASE3.2.1 | 需求变更 BASE3.1.1 | feature BASE3.2.1 [摘要]' },
-    handler: createCommitCommandHandler(),
   })
 
   // PROMPT_TEXT as a per-assembly callback (验证批次结论，§5-2): AssembleContext

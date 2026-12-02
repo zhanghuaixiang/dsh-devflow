@@ -7,10 +7,12 @@
   "exports": {
     ".": "./index.js",
     "./tool": "./src/tool.js",
-    "./locale/*.json": "./locale/*.json"
+    "./locale/*.json": "./locale/*.json",
+    "./commit": "./commit-plugin.js"
   },
   "files": [
     "index.js",
+    "commit-plugin.js",
     "src",
     "cordis.patch.yml",
     "locale/*.json",

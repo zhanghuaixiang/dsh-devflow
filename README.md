@@ -114,7 +114,18 @@ DevFlow：风险 中｜变更 3 个文件｜影响 7 处｜测试点 4 条
 
 ## 提交
 
-用户明确要求提交时调用 `devflow_commit`：
+提交功能由独立的 **devflow-commit** 插件行提供（`@local/dsh-devflow/commit`），默认开启。
+在 **Plugins / 插件设置** 中可单独启用或禁用该行；关闭后不注册提交工具、命令、系统提示与 skill，`devflow` 的影响分析和团队协作不受影响。
+主插件关闭时，提交插件仍可独立运行。也可在 profile patch 中按行覆盖（不要禁用整个 bundle）：
+
+```yaml
+- id: devflow-commit
+  disabled: true # false 为开启
+```
+
+独立提交插件也接受 `config.enabled: false`；分析参数（ignore、limits、cache 等）需在该行单独配置，不再继承主插件配置。更新已安装的 bundle 后重新加载 Host，使新增插件行生效。
+
+只有用户显式发送 `/devflow_commit` 或 `/devflow-commit` 斜杠指令发起提交后，Agent 才调用 `devflow_commit`。普通聊天提及“提交”、自然语言要求提交但没有指令、引用或讨论指令，都不会自动触发工具、预演或确认；已有指令发起的流程中的确认重试可继续：
 
 ```text
 devflow_commit({ type: 'feature' | 'change' | 'bugfix', id: '10086', summary?, paths?, pull?, push?, dryRun?, confirmed? })

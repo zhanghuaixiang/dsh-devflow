@@ -75,6 +75,19 @@ test('无法弹确认时返回 needsConfirmation，不提交', async () => {
   assert.ok(!git.calls.some(args => args[0] === 'commit'))
 })
 
+test('指令发起后无法弹确认：确认前不提交，用户确认后可重试', async () => {
+  const git = fakeGit()
+  const tool = createCommitTool({ getRoot: () => root, config, gitRunner: git.run })
+  const args = { type: 'feature', id: '9', paths: ['src/components/Button.vue'] }
+  const pending = await tool.execute(args, {})
+  assert.equal(pending.needsConfirmation, true)
+  assert.ok(!git.calls.some(args => args[0] === 'add' || args[0] === 'commit'))
+  const confirmed = await tool.execute({ ...args, confirmed: true }, {})
+  assert.equal(confirmed.ok, true)
+  assert.equal(confirmed.message, pending.message)
+  assert.equal(git.calls.filter(args => args[0] === 'commit').length, 1)
+})
+
 test('confirmed:true 跳过询问并直接提交', async () => {
   const git = fakeGit()
   let asked = false

@@ -38,7 +38,7 @@ export function createCommitCommandHandler() {
 
     const { type, id, summaryHint } = parsed
     const prompt = [
-      '用户通过 /devflow_commit 发起提交。',
+      '用户通过显式斜杠指令 /devflow_commit（兼容 /devflow-commit）发起提交；仅本次指令及其确认流程授权调用工具，不要因后续普通聊天提及“提交”自动再次发起。',
       `- 类型：${type}（${TYPE_LABELS[type]}）`,
       `- 需求编号：${id}`,
       summaryHint ? `- 用户摘要提示：${summaryHint}` : '- 用户摘要提示：未提供',
@@ -46,7 +46,7 @@ export function createCommitCommandHandler() {
       '请执行：',
       '1. 阅读当前 Git 变更，用 1~2 句简明中文总结改了什么（≤40 字，不要罗列全部文件）。',
       `2. 调用 devflow_commit({ type: '${type}', id: '${id}', summary: '<你的总结>' })；有用户提示时优先采用。`,
-      '3. 工具会弹出【是】【否】确认，必须由用户选择，不要传 confirmed:true。',
+      '3. 工具会弹出【是】【否】确认，必须由用户选择，不要传 confirmed:true。若返回 needsConfirmation，用 ask_user_question 提供【是】【否】，仅用户选择【是】后带 confirmed:true 重试；选择【否】则结束本次提交。',
       '4. 把提交信息、sha、拉取/冲突状态汇报给用户。',
     ].join('\n')
 

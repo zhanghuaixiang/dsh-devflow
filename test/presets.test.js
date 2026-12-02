@@ -320,3 +320,13 @@ test('批次 4 persona 契约：中断止损 / git 白名单 / 回填轮次与�
     assert.match(developer, new RegExp(banned.replace(/ /g, ' ')), `白名单应明确禁止 ${banned}`)
   }
 })
+
+test('提交是可单独禁用的 Host 行，入口在包导出与发布清单中', { skip }, () => {
+  const commit = rows.find(row => row.id === 'devflow-commit')
+  assert.ok(commit)
+  assert.equal(commit.name, '@local/dsh-devflow/commit')
+  assert.equal(commit.disabled, false)
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.exports['./commit'], './commit-plugin.js')
+  assert.ok(pkg.files.includes('commit-plugin.js'))
+})
