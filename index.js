@@ -3,6 +3,7 @@ import { createCommitCommandHandler, createReviewCommandHandler, createTeamComma
 import { createTeamEntryTool } from './src/team.js'
 import { createBoardEntryExtension } from './src/board-entry.js'
 import { resolveConfig } from './src/config.js'
+import { registerUnknownToolGuard } from './src/unknown-tool-guard.js'
 
 export const name = 'devflow'
 export const inject = ['tools']
@@ -37,6 +38,7 @@ const PROMPT_TEXT = [
   'devflow_team 返回 started: true 后，本会话不要自己再派发子卡里的角色——根卡会话里会派发；只在用户追问时用 task_board_get 查看进度。',
   'devflow_team 返回 P0 直做（reason: direct）时，不建子卡也不要派发 subagent，直接在本会话完成需求。',
   'devflow_team 返回 ok: false 时，把 message 如实转述给用户，并给出手工替代方案（切换预设到 DevFlow 主控后由主控用 subagent 分派）。',
+  '工具调用纪律：tools 清单里的 name 字段是唯一的工具名，逐字照抄，不要从目录文案或说明里拼词（没有名为 skillskill 或 skilltool 的工具）；加载 skill 用 skill 工具，name 参数传 skill 的名字（如 devflow-team）。',
 ].join('\n')
 
 // Deliberately a skill, not a static global prompt section: the section above IS
@@ -447,6 +449,11 @@ function boardResolver(ctx) {
 export function apply(ctx, config = {}) {
   const cfg = resolveConfig(config)
   if (!cfg.enabled) return
+
+  // Unknown-tool guard (batch 6): deny an unresolvable tool_call name in
+  // `tools/pre-execute` with corrective feedback instead of letting it die at
+  // dispatch as a bare `Error: unknown tool "..."`. Fail-open by construction.
+  registerUnknownToolGuard(ctx)
 
   const getRoot = exec => {
     const session = exec?.agent?.session

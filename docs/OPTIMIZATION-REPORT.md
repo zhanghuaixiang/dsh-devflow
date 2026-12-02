@@ -25,7 +25,7 @@
 
 ## 2. 统一实施路线图
 
-> **实施状态**：批次 0 ✅、批次 1 ✅、批次 2 ✅、批次 3 ✅、批次 4 ✅ 已完成（2026-12-01，162 pass / 0 fail，明细见 [PROGRESS.md](PROGRESS.md) 第 11 节）。
+> **实施状态**：批次 0 ✅、批次 1 ✅、批次 2 ✅、批次 3 ✅、批次 4 ✅、批次 5 ✅（2026-12-01，164 pass / 0 fail）、批次 6 ✅（2026-12-02，172 pass / 0 fail，unknown tool 纠错护栏）已完成，明细见 [PROGRESS.md](PROGRESS.md) 第 11 节。
 
 按「先零风险微修 → 再接线 → 再瘦身 → 再结构重构 → 最后可靠性加固」排序。
 **每批内部与批间均无依赖冲突**（冲突协调点见第 3 节）。
@@ -110,6 +110,16 @@
 | 新增 2 条测试：section 收敛合同（角色空文本/liangshen 与 standard 与 null 保留全文/text 必为函数）+ fail-open（agentPresets 缺失、agent undefined） | test\commit-command.test.js | ✅ |
 | §5-1（无硬步数上限，保持 prompt 预算）、§5-5（tester 缺 tool-jobs 的超时收输出风险确认，暂不扩工具面） | 结论记录 | ✅ 记录 |
 | §5-3（record-external-outcome Host 侧不可查证→防御性短 summary）、§5-6（board-entry 不传 initiator 的不对称，Host 侧不可查证→记录不改） | 结论记录 | ✅ 记录 |
+
+### 批次 6 · unknown tool 纠错护栏 ✅ 已完成（2026-12-02，172 pass / 0 fail）
+
+修复用户报告的 `Error: unknown tool "skillskill"`：模型把 skill 目录文案里的专名拼进了 tool_call 名字，Host 管线对未注册名字直到 dispatch 才抛裸错误（无纠正线索）。根因链路与修复明细见 [PROGRESS.md](PROGRESS.md) §11 批次 6。
+
+| 改动 | 位置 | 状态 |
+|---|---|---|
+| pre-execute 纠错护栏：unknown 名字（`executable`+`get` 双查均空）deny 并返回纠正反馈（名字纪律 + skill 专属语法 + ≤3 个可见清单内的 did-you-mean）；fail-open 全覆盖 | src\unknown-tool-guard.js（新）+ index.js apply() 接线 | ✅ |
+| PROMPT_TEXT 工具调用纪律一行（name 逐字照抄、无 skillskill/skilltool、skill 工具正确语法） | index.js PROMPT_TEXT | ✅ |
+| 新增 8 条测试：normalize/editDistance/建议排序与截断/skill 文案/放行拦截/可见清单不越权/四路 fail-open/无 ctx.on 跳过 | test\unknown-tool-guard.test.js（新） | ✅ |
 
 ---
 

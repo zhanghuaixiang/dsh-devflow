@@ -360,3 +360,32 @@ developer 是唯一写权限+shell 角色，但挂载里混进了小改动场景
 **验证边界说明（本批确认的查证方法论）**：Web GUI task board 的 Host 实现（`record-external-outcome`/`board.apply` initiator 缺省行为）不在安装介质内，grep 全 dsh 树无命中——不可查证 ≠ 不存在，结论一律按「工具面契约（README/工具 schema 措辞）+ 插件侧防御性行为」书写，不在文档中断言 Host 内部行为。
 
 **验证**：`node --test test/*.test.js` → 164 pass / 0 fail（新增 2 条）。
+
+### 批次 6 · unknown tool 纠错护栏 ✅（2026-12-02 完成，172 pass / 0 fail）
+
+用户报告：调用 devflow-team 工具时频繁出现 `Error: unknown tool "skillskill"`。全链路查证（dsh-tools 源码）定位根因后实施两层修复。
+
+**根因链路**（全部经 asar 源码逐行确认）：
+
+1. 模型在 tool_call 里发出字面名 `skillskill`（`skill` 目录文案反复出现「调用 \`skill\` 工具」，专名相邻导致 LLM 把工具名拼进名字本身）；
+2. 原样进入 `executeToolBatch`（batch.ts:66 `name: block.name`，无任何规范化/别名层）；
+3. `createExecution` 对未注册名字**不拒绝**——pipeline.ts:126-128 注释明确「unknown tools retain dispatch-stage handling」，调用照常走 `tools/pre-execute` waterfall；
+4. 直到 dispatch 阶段（pipeline.ts:277-278）才抛 `ToolNotFoundError` → 模型只看到裸的 `Error: unknown tool "skillskill"`，无任何纠正线索，可能连续数轮重试变体名。
+5. 宿主无重映射面：`tools/execute` waterfall 契约「call identity remains immutable」（events.ts:21），`tools/post-execute` 同样重解析原名。
+
+**修复一：pre-execute 纠错护栏**（可用的唯一扩展缝——unknown 名字仍会走 pre-execute）：
+
+| 项 | 内容 |
+|---|---|
+| 拦截点 | `tools/pre-execute` waterfall：`executable()` 与 `get()` 双查均 undefined 才 deny（绝不低于管线自身解析面） |
+| 反馈内容 | 「工具 X 不存在，本次调用未执行」+ 名字纪律 + skill 专属语法纠正（工具名单独一个 `skill`，skill 名进 name 参数）+ did-you-mean 候选（≤3 个：子串包含优先，编辑距离 ≤2 次之） |
+| 建议范围 | 只从**调用方可见**清单算（`schemas(agent)`），不向不可见 skill 越权泄露 |
+| fail-open | 服务缺失 / 查询抛错 / exec 变形 / 名字可经任一公开面解析 → 一律放行 `next()`；ctx 无 `on` 则静默不注册 |
+
+位置：[src/unknown-tool-guard.js](../src/unknown-tool-guard.js)（`normalizeName` / `boundedEditDistance` 有界 O(width) / `similaritySuggestions` / `unknownToolMessage` / `registerUnknownToolGuard`），接线 [index.js](../index.js) `apply()` 首行。
+
+**修复二：预防文案**：PROMPT_TEXT 增加一行工具调用纪律（name 字段逐字照抄、没有 `skillskill`/`skilltool` 这类名字、加载 skill 的正确语法），随批次 5 的 per-preset 回调机制只对非角色预设注入。
+
+**测试**：新增 [test/unknown-tool-guard.test.js](../test/unknown-tool-guard.test.js) 8 条——normalize/editDistance 数学性质、建议排序与截断、skill 专属文案、放行/拦截、按可见清单算建议（不越权）、四路 fail-open、无 ctx.on 静默跳过。
+
+**验证**：`node --test test/*.test.js` → 172 pass / 0 fail（新增 8 条）。
