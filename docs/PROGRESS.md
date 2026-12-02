@@ -389,3 +389,40 @@ developer 是唯一写权限+shell 角色，但挂载里混进了小改动场景
 **测试**：新增 [test/unknown-tool-guard.test.js](../test/unknown-tool-guard.test.js) 8 条——normalize/editDistance 数学性质、建议排序与截断、skill 专属文案、放行/拦截、按可见清单算建议（不越权）、四路 fail-open、无 ctx.on 静默跳过。
 
 **验证**：`node --test test/*.test.js` → 172 pass / 0 fail（新增 8 条）。
+
+### 批次 7 · 双写名改写修复（skillskill 循环根治）✅（2026-12-02 完成，173 pass / 0 fail）
+
+批次 6 部署后用户反馈重启 DSH 问题依旧。逐帧解码失败会话（session-ccb48b97，92 帧 zstd）证实：护栏 4 行纠正文案**每次都完整送达**模型（`你可能想调用的是：skill` 出现 36 次），但 `skillskill` 仍被调用 26 次、`globglob` 17 次——纠正反馈对该模型完全无效。交叉排查 all-ai-to-dsh 桥（trae/protocol.ts `normalizeToolCalls` 名字原样透传）排除本地改写，确认双写来自 trae 上游模型输出（gpt-6.1-sol via trae）：模型自认为调的就是 `skill`，所以纠正永远无效，且机械性地把**每个**工具名都双写。
+
+**方案演进**：否决了别名注册方案（为双写名注册转发工具）——step toolSet 是步开始时的 admitted 快照（index.ts:284-295 `view()` 只回放 admitted 名单），中途注册的别名本轮 dispatch 查不到，且会污染下一轮所有 agent 的工具清单。最终采用**就地改写**：
+
+| 项 | 内容 |
+|---|---|
+| 依据 | exec 对象在 `notifyResult` 前完全可变（pipeline.ts:410 才 `Object.freeze`）；dispatch 从 `exec.name` 重新解析注册表（pipeline.ts:277） |
+| 触发条件 | 名字匹配双写模式 `^(x)\1$`（`skillskill`→`skill`、`globglob`→`glob`）**且**基础名经 `executable()`/`get()` 可解析（含 agent scope + step toolSet，不越权修复不可见工具） |
+| 动作 | pre-execute 里 `exec.name = 基础名` 后放行 `next()`；随后的 dispatch 直接命中真工具，参数/输出校验与 render 全走真定义，模型看到的就是一次成功调用 |
+| 边界 | 基础名不可见或不可解析 → 维持批次 6 的 deny 纠错反馈（对正常拼写错误仍然有效）；改写仅在模式+可解析同时成立时发生 |
+| 代价 | 创建期捕获的可选 `projectContent` 回调被跳过（契约可选，绝大多数工具未定义）；无其他副作用 |
+
+位置：[src/unknown-tool-guard.js](../src/unknown-tool-guard.js) `rewriteDoubledName`，接线不变（批次 6 的 pre-execute 监听内）。
+
+**测试**：[test/unknown-tool-guard.test.js](../test/unknown-tool-guard.test.js) 更新——双写名改写断言（exec.name 落地为基础名）、基础名不可见时维持 deny 且不改写、半双写名仍走 did-you-mean；共 10 条护栏测试。
+
+**验证**：`node --test test/*.test.js` → 173 pass / 0 fail。
+
+### 批次 8 · developer 预设 tool-todo required 配置修复 ✅（2026-12-02 完成，173 pass / 0 fail）
+
+用户报告 P2 根卡派发时子 agent 启动即被运行时配置错误阻断：`tool-todo` 缺少必填项 `allowParallelInProgress`，开发与测试两个子卡全部阻塞。
+
+**根因**：批次 3 给 developer 做「todo 线性推进」收敛时，把 cordis.patch.yml 里 developer 预设的 `tool-todo` 条目改成了**裸挂载**（删掉了整个 config 块）——但 `allowParallelInProgress` 在 dsh-tool-todo 的 Config schema 里是 `z.boolean().required()`（src/index.ts:41-43，无 default），省略即插件加载失败「缺少必填项」。批次 3 的本意是 false（线性推进），正确写法是显式 `config: { allowParallelInProgress: false }`。
+
+**为何测试没拦住**：既有断言是 `assert.notEqual(todo.config?.allowParallelInProgress, true)`——对 `undefined` 也放行，恰好漏掉「required 键被整行删掉」这种回归。断言已收紧为 `assert.equal(..., false)`，显式要求存在且为 false。
+
+**排查覆盖**：全量核对 patch 里所有裸挂载工具的 Config schema——pwsh/bash/fs/jobs/skill/ask-user 全部字段带 `.default()`，fs-search 的 required 字段 `sampleOverCapGlobResults` 在全部 5 个挂载点都有显式配置；tool-todo 是唯一踩雷点。
+
+| 改动 | 位置 | 状态 |
+|---|---|---|
+| developer 预设 tool-todo 补显式 `config: { allowParallelInProgress: false }`（含 required 语义注释） | cordis.patch.yml | ✅ |
+| 断言收紧：notEqual(true) → equal(false)，防 required 键被删的回归 | test/presets.test.js | ✅ |
+
+**验证**：`node --test test/*.test.js` → 173 pass / 0 fail。

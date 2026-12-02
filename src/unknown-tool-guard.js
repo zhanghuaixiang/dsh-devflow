@@ -118,6 +118,36 @@ function visibleNames(service, agent) {
 }
 
 /**
+ * Doubled-name repair: some models systematically emit every tool name twice
+ * (`skillskill`, `globglob`, `grepgrep` — observed 26/17/… times in one session,
+ * immune to corrective feedback because the model believes it called `skill`).
+ * For those calls the only durable fix is to make the mistyped call SUCCEED.
+ *
+ * The pipeline's execution object stays mutable until the result freezes it
+ * (pipeline.ts `notifyResult` → `Object.freeze`), and dispatch re-resolves the
+ * registry from `exec.name` (pipeline.ts:277) — so rewriting `exec.name` to the
+ * base name here makes the very next dispatch land on the real tool with the
+ * original arguments. Argument/output validation and rendering all use the
+ * real tool definition resolved at dispatch, so the model simply sees a
+ * successful call. Only an optional `projectContent` callback captured before
+ * policy would be skipped, and that is optional by contract.
+ */
+function rewriteDoubledName(service, exec) {
+  const doubled = /^([a-z][a-z0-9_]*?)\1$/.exec(exec.name)
+  const base = doubled?.[1]
+  if (!base) return false
+  let real
+  try {
+    real = service.executable(base, exec.agent, exec.toolSet) ?? service.get?.(base, exec.agent, exec.toolSet)
+  } catch {
+    return false
+  }
+  if (!real || typeof real.execute !== 'function') return false
+  exec.name = base
+  return true
+}
+
+/**
  * Install the pre-execute guard. Registration is defensive: a context without
  * `ctx.on` (never true for a real cordis plugin scope, but cheap to check) or a
  * tools service without the query surface simply skips the guard.
@@ -141,6 +171,13 @@ export function registerUnknownToolGuard(ctx) {
       return next()
     }
     if (known) return next()
+    // Doubled-name models: rewrite in place so this call dispatches to the
+    // real tool instead of looping on corrective feedback the model ignores.
+    try {
+      if (rewriteDoubledName(service, exec)) return next()
+    } catch {
+      // fall through to the deny path below
+    }
     const suggestions = similaritySuggestions(exec.name, visibleNames(service, exec.agent))
     return { kind: 'deny', reason: unknownToolMessage(exec.name, suggestions) }
   })

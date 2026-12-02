@@ -50,13 +50,14 @@ test('unknownToolMessage：skill 类拼接给出精确调用语法与候选', ()
 
 /** A tools double mirroring the real service's public query surface. */
 function fakeTools({ known = [], hidden = [] } = {}) {
+  const definitionFor = name => ({ name, execute: async () => ({}) })
   return {
     schemas(agent) {
       if (agent === 'hidden-agent') return hidden.map(name => ({ name }))
       return known.map(name => ({ name }))
     },
     executable(name, agent) {
-      return (agent === 'hidden-agent' ? hidden : known).includes(name) ? { name } : undefined
+      return (agent === 'hidden-agent' ? hidden : known).includes(name) ? definitionFor(name) : undefined
     },
     get(name, agent) {
       return this.executable(name, agent)
@@ -81,7 +82,7 @@ function fakeCtx(tools) {
 
 const next = () => ({ kind: 'allow' })
 
-test('护栏放行已知工具，拦截未知名字并给纠正反馈', async () => {
+test('护栏放行已知工具，双写名就地改写为基础名放行', async () => {
   const ctx = fakeCtx(fakeTools({ known: ['skill', 'grep', 'read', 'glob', 'devflow_team'] }))
   registerUnknownToolGuard(ctx)
   const guard = ctx.listeners['tools/pre-execute']
@@ -91,11 +92,35 @@ test('护栏放行已知工具，拦截未知名字并给纠正反馈', async ()
   const allowed = await guard({ name: 'skill', agent: undefined, toolSet: undefined }, next)
   assert.deepEqual(allowed, { kind: 'allow' })
 
-  // unknown concatenated name is denied with corrective feedback
-  const denied = await guard({ name: 'skillskill', agent: undefined, toolSet: undefined }, next)
+  // doubled name with a resolvable base is rewritten IN PLACE and allowed:
+  // the pipeline re-resolves exec.name at dispatch, so the call succeeds
+  const exec = { name: 'skillskill', agent: undefined, toolSet: undefined }
+  const rewritten = await guard(exec, next)
+  assert.deepEqual(rewritten, { kind: 'allow' })
+  assert.equal(exec.name, 'skill', 'exec.name must be rewritten to the base tool name')
+
+  const execGlob = { name: 'globglob', agent: undefined, toolSet: undefined }
+  assert.deepEqual(await guard(execGlob, next), { kind: 'allow' })
+  assert.equal(execGlob.name, 'glob')
+})
+
+test('双写名基础名也不可见时仍拦截并给纠正反馈', async () => {
+  const ctx = fakeCtx(fakeTools({ known: ['read', 'grep'] }))
+  registerUnknownToolGuard(ctx)
+  const guard = ctx.listeners['tools/pre-execute']
+
+  // `skill` is not visible, so `skillskill` cannot be repaired — deny with feedback
+  const exec = { name: 'skillskill', agent: undefined, toolSet: undefined }
+  const denied = await guard(exec, next)
   assert.equal(denied.kind, 'deny')
   assert.match(denied.reason, /"skillskill" 不存在/)
   assert.match(denied.reason, /skill 工具并传 name: "devflow-team"/)
+  assert.equal(exec.name, 'skillskill', 'unrepairable calls must not be rewritten')
+
+  // half-doubled names that don't match the doubled pattern stay denied
+  const half = await guard({ name: 'grpe', agent: undefined, toolSet: undefined }, next)
+  assert.equal(half.kind, 'deny')
+  assert.match(half.reason, /你可能想调用的是：grep/)
 })
 
 test('护栏按调用方可见清单计算建议，不越权', async () => {
@@ -103,14 +128,16 @@ test('护栏按调用方可见清单计算建议，不越权', async () => {
   registerUnknownToolGuard(ctx)
   const guard = ctx.listeners['tools/pre-execute']
 
-  // the subagent cannot see `skill`, so no skill suggestion from an invisible list
+  // the subagent cannot see `skill`, so `skillskill` is unrepairable and gets
+  // denied — with no suggestion drawn from an invisible list
   const denied = await guard({ name: 'skillskill', agent: 'hidden-agent', toolSet: undefined }, next)
   assert.equal(denied.kind, 'deny')
   assert.ok(!denied.reason.includes('你可能想调用的是'), 'no suggestions from an invisible list')
 
-  // the same name from an agent that CAN see `skill` gets the suggestion
-  const visible = await guard({ name: 'skillskill', agent: undefined, toolSet: undefined }, next)
-  assert.match(visible.reason, /skill/)
+  // the same name from an agent that CAN see `skill` gets rewritten and allowed
+  const exec = { name: 'skillskill', agent: undefined, toolSet: undefined }
+  assert.deepEqual(await guard(exec, next), { kind: 'allow' })
+  assert.equal(exec.name, 'skill')
 })
 
 test('护栏 fail-open：服务缺失、查询抛错、exec 变形都不拦截', async () => {

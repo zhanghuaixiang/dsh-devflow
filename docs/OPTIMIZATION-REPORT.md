@@ -25,7 +25,7 @@
 
 ## 2. 统一实施路线图
 
-> **实施状态**：批次 0 ✅、批次 1 ✅、批次 2 ✅、批次 3 ✅、批次 4 ✅、批次 5 ✅（2026-12-01，164 pass / 0 fail）、批次 6 ✅（2026-12-02，172 pass / 0 fail，unknown tool 纠错护栏）已完成，明细见 [PROGRESS.md](PROGRESS.md) 第 11 节。
+> **实施状态**：批次 0 ✅、批次 1 ✅、批次 2 ✅、批次 3 ✅、批次 4 ✅、批次 5 ✅（2026-12-01，164 pass / 0 fail）、批次 6 ✅（2026-12-02，172 pass / 0 fail，unknown tool 纠错护栏）、批次 7 ✅（2026-12-02，173 pass / 0 fail，双写名改写根治 skillskill 循环）、批次 8 ✅（2026-12-02，173 pass / 0 fail，developer tool-todo required 配置修复）已完成，明细见 [PROGRESS.md](PROGRESS.md) 第 11 节。
 
 按「先零风险微修 → 再接线 → 再瘦身 → 再结构重构 → 最后可靠性加固」排序。
 **每批内部与批间均无依赖冲突**（冲突协调点见第 3 节）。
@@ -120,6 +120,24 @@
 | pre-execute 纠错护栏：unknown 名字（`executable`+`get` 双查均空）deny 并返回纠正反馈（名字纪律 + skill 专属语法 + ≤3 个可见清单内的 did-you-mean）；fail-open 全覆盖 | src\unknown-tool-guard.js（新）+ index.js apply() 接线 | ✅ |
 | PROMPT_TEXT 工具调用纪律一行（name 逐字照抄、无 skillskill/skilltool、skill 工具正确语法） | index.js PROMPT_TEXT | ✅ |
 | 新增 8 条测试：normalize/editDistance/建议排序与截断/skill 文案/放行拦截/可见清单不越权/四路 fail-open/无 ctx.on 跳过 | test\unknown-tool-guard.test.js（新） | ✅ |
+
+### 批次 7 · 双写名改写修复（skillskill 循环根治）✅ 已完成（2026-12-02，173 pass / 0 fail）
+
+批次 6 部署后验证发现纠正反馈**送达但无效**：失败会话日志逐帧解码证实 4 行纠正文案每次都完整送达，模型（gpt-6.1-sol via trae，双写来自上游输出、本地桥已排除）仍机械双写所有工具名——模型自认为调的就是正确名字，反馈永远无效。方案演进：别名注册（step toolSet 步首快照拦截中途注册，且污染工具清单）→ **就地改写**：pre-execute 里把匹配 `^(x)\1$` 且基础名可解析的双写名 `exec.name` 改回基础名（dispatch 期重新解析 pipeline.ts:277、exec 冻结前可变），拼错的调用直接成功；基础名不可见则维持批次 6 deny 反馈。明细见 [PROGRESS.md](PROGRESS.md) §11 批次 7。
+
+| 改动 | 位置 | 状态 |
+|---|---|---|
+| `rewriteDoubledName`：双写模式匹配 + 基础名 `executable()`/`get()`（含 scope/toolSet）可解析才就地改写并放行 | src\unknown-tool-guard.js | ✅ |
+| 测试更新为 10 条：双写改写断言（exec.name 落地基础名）/基础名不可见维持 deny 且不改写/半双写名仍 did-you-mean | test\unknown-tool-guard.test.js | ✅ |
+
+### 批次 8 · developer 预设 tool-todo required 配置修复 ✅ 已完成（2026-12-02，173 pass / 0 fail）
+
+修复子 agent 启动即失败的运行时配置错误：`tool-todo` 缺少必填项 `allowParallelInProgress`。批次 3 的 developer 瘦身把该条目改成了裸挂载，但此配置在 dsh-tool-todo 里是 `z.boolean().required()`（无 default），省略即插件加载失败，P2 根卡的开发/测试子卡全部被阻断。修复为显式 `config: { allowParallelInProgress: false }`（批次 3 的本意即线性推进）；同时把「不是 true」的弱断言收紧为「必须显式 false」，防 required 键被删的回归。全量核对过 patch 里其他裸挂载工具（pwsh/bash/fs/jobs/skill/ask-user 均有 default，fs-search 的 required 字段全部挂载点都显式配置），tool-todo 是唯一踩雷点。明细见 [PROGRESS.md](PROGRESS.md) §11 批次 8。
+
+| 改动 | 位置 | 状态 |
+|---|---|---|
+| developer 预设 tool-todo 补显式 `allowParallelInProgress: false` | cordis.patch.yml | ✅ |
+| 断言收紧 notEqual(true) → equal(false) | test\presets.test.js | ✅ |
 
 ---
 

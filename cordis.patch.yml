@@ -289,6 +289,10 @@
               sampleOverCapGlobResults: false
           - id: tool-todo
             name: '@deepseek-ai/dsh-tool-todo'
+            # allowParallelInProgress 是 tool-todo 的 required 配置（省略即加载
+            # 失败「缺少必填项」）；false = 线性推进纪律（批次 3 的本意）。
+            config:
+              allowParallelInProgress: false
           - id: compaction
             name: cordis:group
             group: true

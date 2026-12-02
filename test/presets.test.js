@@ -235,7 +235,9 @@ test('developer 瘦身：不挂 tool-web 与 present，todo 不允许并行挂�
   assert.ok(!names.includes('@deepseek-ai/dsh-tool-present'), 'developer must not mount present（产出是文本汇报给主控）')
   const todo = pluginNamed('devflow-developer', '@deepseek-ai/dsh-tool-todo')
   assert.ok(todo, 'developer keeps the todo tool')
-  assert.notEqual(todo.config?.allowParallelInProgress, true, '20 步预算角色应线性推进，不允许并行 in-progress')
+  // tool-todo 的 Config 是 required：省略 = 加载失败「缺少必填项」（批次 3 的教训）。
+  // 必须显式 false（线性推进），不能只断言"不是 true"——那对 undefined 也放行。
+  assert.equal(todo.config?.allowParallelInProgress, false, 'allowParallelInProgress 必须显式声明为 false（required 配置）')
 })
 
 test('persona 与 TEAM_ROLES 契约一致：产出清单与引擎接线两边都提', { skip }, () => {
