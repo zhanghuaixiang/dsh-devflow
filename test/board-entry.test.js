@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createBoardEntryExtension, BOARD_EXTENSION_ID } from '../src/board-entry.js'
-import { DEFAULT_PIPELINE, rolesForPipeline, teamRootTag } from '../src/team.js'
+import { createTeamEntryTool, DEFAULT_PIPELINE, rolesForPipeline, teamRootTag } from '../src/team.js'
 
 /**
  * A board double shaped like the real service: `apply` records actions and
@@ -18,9 +18,7 @@ function fakeBoard() {
       if (action.kind === 'create') {
         tasks.push({
           id: action.id,
-          title: action.input.title,
-          parentId: action.input.parentId,
-          tags: action.input.tags,
+          ...action.input,
           status: 'todo',
           executions: [],
         })
@@ -28,6 +26,9 @@ function fakeBoard() {
       if (action.kind === 'run') {
         const task = tasks.find(item => item.id === action.taskId)
         if (task) task.status = 'running'
+      }
+      if (action.kind === 'update') {
+        Object.assign(tasks.find(item => item.id === action.taskId), action.patch)
       }
       if (action.kind === 'delete') {
         // 部分失败清理会退卡；替身必须同样处理，否则孤儿卡会留下
@@ -139,16 +140,7 @@ test('接管后按默认档建出子卡并把根卡交回看板启动', async ()
   assert.equal(runs.length, 1)
   assert.equal(runs[0].action.taskId, 'root-1')
 
-  // and the marker lands before the restart, so a failed restart never re-expands
-  // （批次 4：written[0] 是 gate 里的 race-guard 标记，written[1] 才是完成标记）
-  assert.equal(written.length, 2)
-  assert.equal(written[0].taskId, 'root-1')
-  assert.equal(written[0].payload.raising, true, 'gate 内先同步写入 raising 中间标记')
-  assert.equal(written[1].taskId, 'root-1')
-  assert.equal(written[1].payload.started, true)
-  assert.equal(written[1].payload.raising, false, 'raise 结束后中间标记必须清除')
-  assert.equal(written[1].payload.pipeline, DEFAULT_PIPELINE)
-  assert.equal(written[1].payload.subtasks.length, creates.length)
+  assert.equal(written.length, 0, '锁不写入宿主快照')
 
   // create-then-run ordering is load-bearing
   const lastCreate = board.calls.map(call => call.action.kind).lastIndexOf('create')
@@ -211,7 +203,7 @@ test('卡片上的档位标签决定建几张子卡', async () => {
   }
   for (const [pipeline, presets] of Object.entries(expectations)) {
     const board = fakeBoard()
-    const { handler, written } = mount(board)
+    const { handler } = mount(board)
     const task = rootCard({ tags: [{ name: teamRootTag }, { name: pipeline.toLowerCase() }] })
     board.tasks.push(task)
 
@@ -220,7 +212,6 @@ test('卡片上的档位标签决定建几张子卡', async () => {
 
     const creates = board.calls.filter(call => call.action.kind === 'create')
     assert.deepEqual(creates.map(call => call.action.input.mode), presets, pipeline)
-    assert.equal(written[1].payload.pipeline, pipeline)
 
     // 根卡 prompt 要跟实际建卡一致，不能还写着四阶段
     const update = board.calls.find(call => call.action.kind === 'update')
@@ -245,45 +236,48 @@ test('P0 标签不拦截，按普通卡交给看板跑', async () => {
   assert.equal(written.length, 0)
 })
 
-test('已有角色子卡时不再展开，交给看板自己跑（由看板强制 liangshen）', () => {
+test('已有开发卡时只补缺失的测试卡', async () => {
   const board = fakeBoard()
   const { handler } = mount(board)
   const task = rootCard()
   board.tasks.push(task, {
     id: 'child-1',
     parentId: 'root-1',
-    title: '需求分析 · x',
-    tags: [{ name: '需求分析' }],
+    title: '代码开发 · x',
+    mode: 'devflow-developer',
+    tags: [{ name: '代码开发' }],
     executions: [],
   })
 
-  assert.equal(handler(task, { trigger: 'manual' }), undefined)
+  assert.deepEqual(handler(task, { trigger: 'manual' }), { kind: 'external' })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(board.tasks.filter(item => item.parentId === task.id).map(item => item.mode), [
+    'devflow-developer', 'devflow-tester',
+  ])
+  assert.equal(board.calls.filter(call => call.action.kind === 'run').length, 1)
 })
 
-test('已记录 started 标记时不再展开（Host 重启后依然幂等）', () => {
+test('旧 started 标记不能阻止缺卡恢复', async () => {
   const board = fakeBoard()
   const payloads = new Map([['root-1', { started: true }]])
   const { handler } = mount(board, { payloads })
   const task = rootCard()
   board.tasks.push(task)
 
-  assert.equal(handler(task, { trigger: 'manual' }), undefined)
+  assert.deepEqual(handler(task, { trigger: 'manual' }), { kind: 'external' })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(board.tasks.filter(item => item.parentId === task.id).length, 2)
 })
 
-test('聊天建出的树也能被识别，避免重复展开', () => {
+test('聊天建出的完整树直接运行，P0 记录不展开', async () => {
   const board = fakeBoard()
   const { handler } = mount(board)
-  const task = rootCard()
-  // a tree devflow_team built in chat: role tags, no marker payload
-  board.tasks.push(task, {
-    id: 'child-chat',
-    parentId: 'root-1',
-    title: '代码开发 · x',
-    tags: [{ name: '代码开发' }],
-    executions: [],
-  })
-
-  assert.equal(handler(task, { trigger: 'manual' }), undefined)
+  const tool = createTeamEntryTool({ getBoard: () => board })
+  for (const pipeline of ['P0', 'P1', 'P2', 'P3', 'P4']) {
+    const result = await tool.execute({ requirement: 'x', pipeline, start: false })
+    const task = board.tasks.find(item => item.id === result.rootTaskId)
+    assert.equal(handler(task, { trigger: 'manual' }), undefined, pipeline)
+  }
 })
 
 test('建卡失败时把卡标成 failed，而不是停在 running', async () => {
@@ -319,54 +313,50 @@ test('建卡失败时把卡标成 failed，而不是停在 running', async () =>
   assert.equal(board.calls.filter(call => call.action.kind === 'run').length, 0)
 })
 
-test('gate 内同步写 raising 中间标记，第二次 Run 不重复展开（批次 4）', async () => {
+test('根卡被旧快照覆盖时，两次 Run 只启动一次', async () => {
   const board = fakeBoard()
   const { handler, written } = mount(board)
   const task = rootCard()
   board.tasks.push(task)
 
-  // 第一次按下 Run：gate 返回 external，同步写入 raising 标记
   assert.deepEqual(handler(task, { trigger: 'manual' }), { kind: 'external' })
-  assert.equal(written.length, 1, 'gate 同步阶段就应写入标记')
-  assert.equal(written[0].payload.raising, true)
-  // 树还没建（微任务里才建）
+  const stale = { ...task, status: 'running' }
+  board.tasks[0] = stale
   assert.equal(board.calls.length, 0)
-
-  // 展开还在进行中，第二次 Run 按下：必须直接放行，不重复建树
-  assert.equal(handler(task, { trigger: 'manual' }), undefined)
-  const createsAfterSecond = board.calls.filter(call => call.action.kind === 'create').length
-
-  // 等第一次展开收尾
+  assert.deepEqual(handler(stale, { trigger: 'manual' }), { kind: 'external' })
   await new Promise(resolve => setTimeout(resolve, 0))
-  const creates = board.calls.filter(call => call.action.kind === 'create')
-  assert.ok(creates.length >= 2, '第一次展开正常建卡')
-  assert.equal(createsAfterSecond, 0, '第二次 Run 没有建任何卡')
+  assert.equal(written.length, 0)
+  assert.equal(board.calls.filter(call => call.action.kind === 'create').length, 2)
+  assert.equal(board.calls.filter(call => call.action.kind === 'run').length, 1)
 })
 
-test('展开完成后 raising 标记清除，且后续 Run 因 started 标记放行（批次 4）', async () => {
+test('启动失败后保留子卡，后续 Run 可直接启动原树', async () => {
   const board = fakeBoard()
-  const payloads = new Map()
-  const { handler, written } = mount(board, { payloads })
+  const apply = board.apply
+  board.apply = (requestId, action) => {
+    if (action.kind === 'run') throw new Error('refused')
+    return apply(requestId, action)
+  }
+  const { handler } = mount(board)
   const task = rootCard()
   board.tasks.push(task)
 
   handler(task, { trigger: 'manual' })
   await new Promise(resolve => setTimeout(resolve, 0))
 
-  const finalPayload = payloads.get('root-1')
-  assert.equal(finalPayload.raising, false, 'raise 结束后中间标记必须清除')
-  assert.equal(finalPayload.started, true)
-  // 清除后的再触发交给看板自己跑
+  assert.equal(task.status, 'failed')
+  assert.equal(board.tasks.filter(item => item.parentId === task.id).length, 2)
   assert.equal(handler(task, { trigger: 'manual' }), undefined)
 })
 
-test('建卡半途失败时清理本次新建的卡，根卡标 failed（批次 4）', async () => {
+test('建卡半途失败时保留已有阶段，重新运行可以续建', async () => {
   const board = fakeBoard()
   // 让第二张子卡（测试卡，默认档 P2 的第二张）创建被拒
+  let refused = true
   const exploded = {
     ...board,
     apply(requestId, action) {
-      if (action.kind === 'create' && String(action.input?.title).includes('代码测试')) {
+      if (refused && action.kind === 'create' && action.input.mode === 'devflow-tester') {
         throw new Error('refused stage 2')
       }
       return board.apply(requestId, action)
@@ -392,16 +382,22 @@ test('建卡半途失败时清理本次新建的卡，根卡标 failed（批次 
   handler(task, { trigger: 'manual' })
   await new Promise(resolve => setTimeout(resolve, 0))
 
-  // 半途建出的开发卡被清理；没有孤儿卡挂在 failed 根卡下
   const children = board.tasks.filter(item => item.parentId === 'root-1')
-  assert.equal(children.length, 0, '部分建出的子卡应被清理')
+  assert.equal(children.length, 1)
   assert.equal(board.tasks.find(item => item.id === 'root-1').status, 'failed')
+  refused = false
+  assert.deepEqual(handler(task, { trigger: 'manual' }), { kind: 'external' })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  const completed = board.tasks.filter(item => item.parentId === task.id)
+  assert.deepEqual(completed.map(item => item.mode), ['devflow-developer', 'devflow-tester'])
+  assert.equal(completed[0].id, children[0].id)
 })
 
-test('启动探针：新建子卡不在看板存活列表时禁用拦截（批次 4）', async () => {
+test('看板只保留部分子卡时不启动，恢复后可重试', async () => {
   const board = fakeBoard()
   // list 返回空：探针看不到刚建的卡，判定宿主丢卡
-  const { handler, written } = mount(board, { listOverride: () => [] })
+  let lost = true
+  const { handler } = mount(board, { listOverride: () => board.tasks.filter(task => !lost || task.mode !== 'devflow-tester') })
   const task = rootCard()
   board.tasks.push(task)
 
@@ -411,15 +407,12 @@ test('启动探针：新建子卡不在看板存活列表时禁用拦截（批�
   // 卡仍被标 failed（树确实没有可运行的载体）
   assert.equal(board.tasks.find(item => item.id === 'root-1').status, 'failed')
 
-  // 探针判定后，同一宿主的下一次 Run 不再拦截——退回 devflow_team 入口
-  const board2 = fakeBoard()
-  const { handler: handler2, written: written2 } = mount(board2)
-  const task2 = rootCard({ id: 'root-2' })
-  board2.tasks.push(task2)
-  // 但如果宿主 list 正常（换一块好板），拦截照常工作——探针是按宿主一次性判定
-  assert.deepEqual(handler2(task2, { trigger: 'manual' }), { kind: 'external' })
+  assert.equal(board.calls.filter(call => call.action.kind === 'run').length, 0)
+  lost = false
+  assert.deepEqual(handler(task, { trigger: 'manual' }), { kind: 'external' })
   await new Promise(resolve => setTimeout(resolve, 0))
-  assert.ok(board2.calls.some(call => call.action.kind === 'run'), '正常宿主上建卡并启动')
+  assert.equal(board.calls.filter(call => call.action.kind === 'run').length, 1)
+  assert.equal(board.calls.filter(call => call.action.kind === 'create').length, 2)
 })
 
 test('看板没有 launch 面时安全降级，不抛错', () => {

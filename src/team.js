@@ -56,6 +56,30 @@ export const TEAM_ROLES = [
 ]
 
 const ROOT_TAG = 'DevFlow'
+const NOTES_SEPARATOR = '--- DevFlow notes ---'
+
+export function teamCardInput(text) {
+  const lines = String(text ?? '').split(/\r?\n/)
+  const at = lines.findIndex(line => line.trim() === NOTES_SEPARATOR)
+  return at < 0
+    ? { requirement: lines.join('\n').trim(), notes: '' }
+    : { requirement: lines.slice(0, at).join('\n').trim(), notes: lines.slice(at + 1).join('\n').trim() }
+}
+
+export function teamPipelineOf(task) {
+  const tag = task?.tags?.map(tag => String(tag?.name ?? '').trim().toUpperCase())
+    .find(name => Object.hasOwn(TEAM_PIPELINES, name))
+  const legacy = task?.prompt?.startsWith('需求原文：\n')
+    ? task.prompt.match(/^流水线：(P[0-4]) /m)?.[1]
+    : undefined
+  return tag ?? legacy ?? DEFAULT_PIPELINE
+}
+
+export function findTeamRoleCard(children, role) {
+  return children.find(task => !task.archivedAt && (
+    task.mode === role.preset || (!task.mode && task.tags?.some(tag => tag?.name === role.label))
+  ))
+}
 
 /**
  * The pipelines a requirement can be routed through.
@@ -408,7 +432,11 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
       properties: {
         requirement: {
           type: 'string',
-          description: '需求原文：用户要达成什么、涉及哪些页面或接口、有没有验收口径。原样传入，不要自己压缩。',
+          description: '新建时必填，传入需求原文。传 rootTaskId 续建或升档时读取原卡需求，不需要再次传入。',
+        },
+        rootTaskId: {
+          type: 'string',
+          description: '续建或升档时指定尚未执行的 DevFlow 根卡 ID；不传则新建。',
         },
         title: {
           type: 'string',
@@ -424,7 +452,7 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
             + 'P2 改+验（≤3 文件、改动明确、有测试；省略 pipeline 时的默认档）/ '
             + 'P3 标准（多文件、需要专门的分析阶段、不动架构与契约）/ '
             + 'P4 全量（跨模块、改接口契约、高风险）。'
-            + '拿不准时选低一档：之后还能加卡，选高了已经付过钱。',
+            + '拿不准时选低一档：根卡启动前可以传 rootTaskId 补卡。',
         },
         notes: {
           type: 'string',
@@ -435,7 +463,7 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
           description: '建卡后是否立即启动根卡，默认 true。P0 不建子卡，忽略此项。',
         },
       },
-      required: ['requirement', 'pipeline'],
+      required: ['pipeline'],
     },
     output: {
       schema: TEAM_SCHEMA,
@@ -444,8 +472,9 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
       },
     },
     async execute(args = {}, exec) {
-      const requirement = String(args.requirement ?? '').trim()
-      if (!requirement) {
+      let requirement = String(args.requirement ?? '').trim()
+      const targetId = String(args.rootTaskId ?? '').trim()
+      if (!requirement && !targetId) {
         return failed('empty-requirement', '缺少需求内容：请把用户的需求原文传进 requirement。')
       }
 
@@ -464,86 +493,104 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
       if (chosen.error) return failed('unknown-pipeline', chosen.error)
       const pipeline = chosen.name
       const roles = rolesForPipeline(pipeline)
-      const notes = String(args.notes ?? '').trim()
+      let notes = String(args.notes ?? '').trim()
 
       const board = await resolveBoard(getBoard)
       if (!board) {
         return failed('board-unavailable', '任务看板未启用，无法建卡。请先在设置里打开任务看板，或改用 subagent 手动分派。')
       }
 
-      const warnings = []
-      const missing = missingPresets(getPresets?.())
-      // A stage that cannot resolve would fail only after the root launched, so
-      // the check is limited to the roles this pipeline actually uses. With no
-      // stages (P0) nothing needs to resolve — the caller does the work.
-      const needed = new Set(['liangshen', ...roles.map(role => role.preset)])
-      const missingNeeded = missing.filter(preset => needed.has(preset))
-      const orchestratorMissing = missingNeeded.includes('liangshen')
-      if (missingNeeded.length) {
-        warnings.push(`缺少 agent 预设：${missingNeeded.join('、')}。请确认 cordis.patch.yml 里有对应的 DevFlow 预设行。`)
-      }
+      const presetFailure = teamPresetFailure(getPresets, roles)
+      if (presetFailure) return { ...failed(presetFailure.reason, presetFailure.message), pipeline }
 
-      const title = trimTo(String(args.title ?? '').trim() || deriveTitle(requirement), 60)
       const initiator = sessionIdOf(exec)
       const apply = action => board.apply(randomUUID(), action, initiator)
 
       let snapshot
       let rootTaskId
-      try {
-        const rootId = randomUUID()
-        snapshot = apply({
-          kind: 'create',
-          id: rootId,
-          input: {
-            title,
-            description: requirement,
-            prompt: rootPrompt(requirement, '', { pipeline, roles, notes }),
-            tags: [{ name: ROOT_TAG }],
-            applyCardDefaults: true,
-          },
-        })
-        if (!findTask(snapshot, rootId)) {
-          return { ...failed('create-refused', '看板没有确认根卡创建（可能已禁用或拒绝）。'), warnings }
+      let originalRoot
+      let title = trimTo(String(args.title ?? '').trim() || deriveTitle(requirement), 60)
+      const tagList = [{ name: ROOT_TAG }, { name: pipeline }]
+      if (targetId) {
+        try {
+          snapshot = board.snapshot()
+        } catch (error) {
+          return failed('board-refused', `无法读取原根卡：${error?.message ?? error}`)
         }
-        rootTaskId = rootId
+        const root = findTask(snapshot, targetId)
+        if (!root || root.parentId || root.archivedAt || !root.tags?.some(tag => tag.name === ROOT_TAG)) {
+          return failed('invalid-root', '指定的卡不是可续建的 DevFlow 根卡。')
+        }
+        const children = (snapshot.tasks ?? []).filter(task => task.parentId === targetId)
+        if (root.executions?.length || root.status === 'running' || children.some(task => task.executions?.length)) {
+          return failed('root-already-executed', '根卡或子卡已启动，不能原地升档或续建。')
+        }
+        if (Number(pipeline[1]) < Number(teamPipelineOf(root)[1])) {
+          return failed('pipeline-downgrade', '不能在原根卡上降档。')
+        }
+        const input = teamCardInput(root.description)
+        requirement = input.requirement
+        notes = args.notes === undefined ? input.notes : notes
+        title = root.title
+        if (!requirement) return failed('empty-requirement', '原根卡没有可用的需求描述。')
+        rootTaskId = targetId
+        originalRoot = root
+      }
+      const description = notes ? `${requirement}\n\n${NOTES_SEPARATOR}\n${notes}` : requirement
+      const tags = originalRoot
+        ? [...originalRoot.tags.filter(tag => !/^P[0-4]$/i.test(tag.name.trim())), tagList[1]]
+        : tagList
+
+      try {
+        if (!rootTaskId) {
+          const rootId = randomUUID()
+          snapshot = apply({
+            kind: 'create',
+            id: rootId,
+            input: {
+              title,
+              description,
+              prompt: rootPrompt(requirement, '', { pipeline, roles, notes }),
+              tags,
+              applyCardDefaults: true,
+            },
+          })
+          if (!findTask(snapshot, rootId)) {
+            return failed('create-refused', '看板没有确认根卡创建（可能已禁用或拒绝）。')
+          }
+          rootTaskId = rootId
+        }
       } catch (error) {
-        return { ...failed('board-refused', `建根卡失败：${error?.message ?? error}`), warnings }
+        return failed('board-refused', `建根卡失败：${error?.message ?? error}`)
       }
 
       const tasks = []
-      if (roles.length > 0) {
-        // Idempotent rebuild (batch 4): if a previous attempt already raised
-        // part of the tree under THIS root (a retried devflow_team call, or a
-        // caller re-running after a refusal), those cards are reused rather
-        // than duplicated. Fresh roots have no children, so this costs nothing
-        // on the happy path.
+      if (roles.length > 0 || targetId) {
         const existingChildren = (snapshot?.tasks ?? []).filter(task => task?.parentId === rootTaskId)
         try {
-          createTeamSubtasks(board, { rootId: rootTaskId, title, initiator, roles, notes, pipeline, tasks, existingTasks: existingChildren })
-        } catch (error) {
-          markRootFailed(board, rootTaskId, initiator)
-          return {
-            ...failed('board-refused', `${error?.message ?? String(error)}。已建成的子卡保留在看板上（本次建卡幂等：下次展开同一根卡时会复用它们，不会产生重复卡）。`),
-            rootTaskId,
-            rootTitle: title,
-            tasks,
-            warnings,
-            sessionDefaultPermission: permissionOf(snapshot),
-            maxSubtaskDepth: limitOf(snapshot, 'maxSubtaskDepth'),
-          }
-        }
-
-        // Root prompt is written before the cards exist, so patch the pointer in
-        // once the tree is complete. A failed patch is not fatal: the board's own
-        // dispatch preamble already lists the subtasks.
-        try {
+          // Persist the intended pipeline before changing any child cards.
+          if (targetId) apply({
+            kind: 'update',
+            taskId: rootTaskId,
+            patch: { description, tags, prompt: rootPrompt(requirement, '', { pipeline, roles, notes }) },
+          })
+          createTeamSubtasks(board, { rootId: rootTaskId, title, initiator, roles, notes, pipeline, tasks, existingTasks: existingChildren, refreshExisting: Boolean(targetId) })
           snapshot = apply({
             kind: 'update',
             taskId: rootTaskId,
             patch: { prompt: rootPrompt(requirement, subtaskList(tasks), { pipeline, roles, notes }) },
           })
-        } catch {
-          /* the root prompt still carries the ordering rules without it */
+        } catch (error) {
+          markRootFailed(board, rootTaskId, initiator)
+          return {
+            ...failed('board-refused', `${error?.message ?? String(error)}。已建成的子卡保留在看板上；请在看板重试原卡，或传 rootTaskId 续建。`),
+            pipeline,
+            rootTaskId,
+            rootTitle: title,
+            tasks,
+            sessionDefaultPermission: permissionOf(snapshot),
+            maxSubtaskDepth: limitOf(snapshot, 'maxSubtaskDepth'),
+          }
         }
       }
 
@@ -557,7 +604,7 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
         rootTitle: title,
         started: false,
         tasks,
-        warnings,
+        warnings: [],
         sessionDefaultPermission: permissionOf(snapshot),
         maxSubtaskDepth: limitOf(snapshot, 'maxSubtaskDepth'),
       }
@@ -573,14 +620,6 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
         }
       }
 
-      if (orchestratorMissing) {
-        return {
-          ...base,
-          ok: false,
-          reason: 'orchestrator-preset-missing',
-          message: '缺少 liangshen 预设，无法启动根卡。已建好的卡保留在看板上。',
-        }
-      }
       if (args.start === false) {
         return { ...base, reason: 'not-started', message: '按请求未启动，可在看板上手动运行根卡。' }
       }
@@ -626,21 +665,24 @@ async function resolveBoard(getBoard) {
   return board && typeof board.apply === 'function' ? board : undefined
 }
 
-/** Card-platform presets this deployment must serve for the team to run at all. */
-function missingPresets(registry) {
-  if (!registry || typeof registry.resolve !== 'function') return []
-  const wanted = ['liangshen', ...TEAM_ROLES.map(role => role.preset)]
-  const missing = []
-  for (const id of wanted) {
-    try {
+export function teamPresetFailure(getPresets, roles) {
+  if (roles.length === 0) return undefined
+  try {
+    const registry = getPresets?.()
+    if (typeof registry?.resolve !== 'function') return undefined
+    const missing = []
+    for (const id of ['liangshen', ...roles.map(role => role.preset)]) {
       const record = registry.resolve(id)
-      if (!record) missing.push(id)
-      else if (record.broken) missing.push(`${id}（${record.broken}）`)
-    } catch {
-      return []
+      if (!record || record.broken) missing.push({ id, label: record?.broken ? `${id}（${record.broken}）` : id })
     }
+    if (!missing.length) return undefined
+    return {
+      reason: missing.some(item => item.id === 'liangshen') ? 'orchestrator-preset-missing' : 'role-preset-missing',
+      message: `无法启动：缺少或损坏的 agent 预设：${missing.map(item => item.label).join('、')}。`,
+    }
+  } catch {
+    return undefined
   }
-  return missing
 }
 
 /**
@@ -742,29 +784,15 @@ function markRootFailed(board, rootTaskId, initiator) {
  *   which cards exist, instead of reporting an empty tree over a partial one.
  * @returns the same `tasks` array, filled in dependency order.
  */
-export function createTeamSubtasks(board, { rootId, title, initiator, roles = TEAM_ROLES, notes = '', pipeline = DEFAULT_PIPELINE, tasks = [], existingTasks = [] }) {
-  // Cards already under the root, matched by role tag. Both entry points tag a
-  // role card with exactly `role.label` (trimmed to the 32-char tag cap), so the
-  // tag is the identity — not the title, which carries the requirement suffix.
-  const existing = new Map()
-  for (const task of existingTasks) {
-    const tags = Array.isArray(task?.tags) ? task.tags : []
-    for (const role of roles) {
-      if (tags.some(tag => tag?.name === trimTo(role.label, 32))) {
-        existing.set(role.preset, task)
-        break
-      }
-    }
-  }
-
+export function createTeamSubtasks(board, { rootId, title, initiator, roles = TEAM_ROLES, notes = '', pipeline = DEFAULT_PIPELINE, tasks = [], existingTasks = [], refreshExisting = false }) {
   for (const [index, role] of roles.entries()) {
     const cardTitle = trimTo(`${role.label} · ${title}`, 80)
-    const reused = existing.get(role.preset)
+    const reused = findTeamRoleCard(existingTasks, role)
+    const prompt = subtaskPrompt(role, index + 1, { notes, pipeline })
     if (reused?.id) {
-      // Half-built tree: keep the card the board already confirmed instead of
-      // paying for a duplicate. Its prompt may be stale (built by an older
-      // version), but the orchestrator reads it via task_board_get and the
-      // dispatch prompt carries the conclusions anyway.
+      if (refreshExisting && (reused.prompt !== prompt || reused.mode !== role.preset)) {
+        board.apply(randomUUID(), { kind: 'update', taskId: reused.id, patch: { prompt, mode: role.preset } }, initiator)
+      }
       tasks.push({ preset: role.preset, label: role.label, taskId: reused.id, title: reused.title ?? cardTitle, reused: true })
       continue
     }
@@ -777,7 +805,7 @@ export function createTeamSubtasks(board, { rootId, title, initiator, roles = TE
         input: {
           title: cardTitle,
           description: role.mission,
-          prompt: subtaskPrompt(role, index + 1, { notes, pipeline }),
+          prompt,
           parentId: rootId,
           mode: role.preset,
           tags: [{ name: trimTo(role.label, 32) }],

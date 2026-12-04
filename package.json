@@ -8,7 +8,8 @@
     ".": "./index.js",
     "./tool": "./src/tool.js",
     "./locale/*.json": "./locale/*.json",
-    "./commit": "./commit-plugin.js"
+    "./commit": "./commit-plugin.js",
+    "./commit/locale/*.json": "./locale/commit/*.json"
   },
   "files": [
     "index.js",
@@ -16,6 +17,7 @@
     "src",
     "cordis.patch.yml",
     "locale/*.json",
+    "locale/commit/*.json",
     "docs"
   ],
   "scripts": {

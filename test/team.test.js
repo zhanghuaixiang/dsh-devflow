@@ -27,12 +27,13 @@ function fakeBoard({ failCreateFor } = {}) {
     calls,
     tasks,
     failCreateFor,
+    snapshot: () => ({ tasks }),
     apply(requestId, action, initiator) {
       calls.push({ requestId, action, initiator })
       if (action.kind === 'create') {
         const label = action.input.title
         if (board.failCreateFor && label.includes(board.failCreateFor)) throw new Error('subtask depth limit (1) exceeded')
-        tasks.push({ id: action.id, title: action.input.title, parentId: action.input.parentId, tags: action.input.tags, status: 'todo' })
+        tasks.push({ id: action.id, ...action.input, status: 'todo', executions: [] })
       }
       if (action.kind === 'run') {
         const task = tasks.find(item => item.id === action.taskId)
@@ -516,21 +517,15 @@ test('devflow_team 失败消息引导幂等续建，且不会把已建卡重复�
   // 第一次调用：P2 建出开发卡后在测试卡处被拒
   const first = await tool.execute({ requirement: '加导出', pipeline: 'P2' }, exec)
   assert.equal(first.ok, false)
-  assert.match(first.message, /幂等/, '失败消息要告诉调用方续建是幂等的')
+  assert.match(first.message, /rootTaskId/)
   assert.equal(first.tasks.length, 1, '报告已建到哪一步')
   assert.equal(first.tasks[0].reused, undefined, '首次建卡没有复用')
 
-  // devflow_team 每次调用都建新根卡（跨调用不共享根），所以跨调用的复用
-  // 由同一根卡的续建承担：解除拒绝后用 createTeamSubtasks 直接验证。
   board.failCreateFor = undefined
-  const roles = rolesForPipeline('P2')
-  const createdTasks = board.tasks.filter(item => item.parentId === first.rootTaskId)
-  const secondTasks = createTeamSubtasks(board, {
-    rootId: first.rootTaskId,
-    title: '加导出',
-    roles,
-    existingTasks: createdTasks,
-  })
+  const second = await tool.execute({ rootTaskId: first.rootTaskId, pipeline: 'P2' }, exec)
+  assert.equal(second.started, true)
+  assert.equal(second.rootTaskId, first.rootTaskId)
+  const secondTasks = second.tasks
   assert.equal(secondTasks.length, 2)
   assert.equal(secondTasks[0].reused, true, '旧开发卡被复用')
   assert.equal(secondTasks[0].taskId, first.tasks[0].taskId)
@@ -541,6 +536,34 @@ test('devflow_team 失败消息引导幂等续建，且不会把已建卡重复�
     .flatMap(item => item.tags.map(tag => tag.name))
   assert.equal(labelCounts.filter(name => name === '代码开发').length, 1)
   assert.equal(labelCounts.filter(name => name === '代码测试').length, 1)
+})
+
+test('未执行的 P2 原地升 P4，复用开发及测试卡并更新测试契约', async () => {
+  const board = fakeBoard()
+  const tool = toolFor(board)
+  const first = await tool.execute({ requirement: '加导出', notes: '已有结论', pipeline: 'P2', start: false }, exec)
+  const second = await tool.execute({ rootTaskId: first.rootTaskId, pipeline: 'P4' }, exec)
+  assert.equal(second.rootTaskId, first.rootTaskId)
+  assert.deepEqual(second.tasks.map(task => task.preset), TEAM_PIPELINES.P4.stages)
+  assert.equal(second.tasks[1].taskId, first.tasks[0].taskId)
+  assert.equal(second.tasks[3].taskId, first.tasks[1].taskId)
+  const tester = board.tasks.find(task => task.id === second.tasks[3].taskId)
+  assert.doesNotMatch(tester.prompt, /轻量审核/)
+  assert.match(tester.prompt, /已有结论/)
+  assert.equal(board.tasks.filter(task => !task.parentId).length, 1)
+  assert.equal(board.calls.filter(call => call.action.kind === 'run').length, 1)
+})
+
+test('已经执行过的根卡不能原地升档，也不另建卡', async () => {
+  const board = fakeBoard()
+  const tool = toolFor(board)
+  const first = await tool.execute({ requirement: '加导出', pipeline: 'P2' }, exec)
+  const root = board.tasks.find(task => task.id === first.rootTaskId)
+  root.status = 'failed'
+  root.executions.push({ endedAt: 1 })
+  const second = await tool.execute({ rootTaskId: first.rootTaskId, pipeline: 'P4' }, exec)
+  assert.equal(second.reason, 'root-already-executed')
+  assert.equal(board.tasks.length, 3)
 })
 
 test('启动被拒时根卡也标 failed（批次 4）', async () => {
@@ -589,6 +612,18 @@ test('预设缺失只看本条流水线用到的角色', async () => {
     .execute({ requirement: '评估影响面', pipeline: 'P1' }, exec)
   assert.equal(result.ok, true)
   assert.equal(result.warnings.length, 0)
+})
+
+test('损坏的主控或角色预设都阻止启动并保留报错原因', async () => {
+  for (const id of ['liangshen', 'devflow-tester']) {
+    const board = fakeBoard()
+    const registry = { resolve: key => key === id ? { broken: 'invalid config' } : { id: key } }
+    const result = await toolFor(board, registry).execute({ requirement: '加导出', pipeline: 'P2' }, exec)
+    assert.equal(result.ok, false)
+    assert.equal(result.started, false)
+    assert.match(result.message, new RegExp(`${id}.*invalid config`))
+    assert.equal(board.calls.length, 0)
+  }
 })
 
 test('预设查询抛错时按未知处理，不阻断建卡', async () => {

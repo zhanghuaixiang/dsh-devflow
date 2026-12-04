@@ -187,7 +187,7 @@ devflow_team({ requirement: '<需求原文>', pipeline: 'P2', title?, notes?, st
 
 不带 `DevFlow` 标签的卡完全不受影响，仍按普通卡运行。
 
-两条路建出来的树遵循同一套定义，所以后续分派方式完全一致。看板入口是幂等的——已记录展开过、或已经存在角色子卡的卡（包括用 `devflow_team` 在会话里建的树）不会再展开第二次。
+两条路建出来的树遵循同一套定义。看板会确认当前档位的角色齐全才启动；建卡或启动失败后可重试原卡，已有子卡会保留。
 
 ### 两种方式共用的行为
 
@@ -211,7 +211,8 @@ devflow_team({ requirement: '<需求原文>', pipeline: 'P2', title?, notes?, st
 - **进度实时播报**：主控每个阶段派发前用一句话向用户播报（如「正在派发开发阶段 →」），子 agent 完成后立刻播报结论要点；不能全程静默直到收尾。
 - **独立审核只存在于 P4**：P2/P3 没有审核卡——tester 的产出合并「测试结果 + 轻量审核问题清单」两段（契约变更、调用方遗漏、与仓库模式不一致），由它兼任轻量审核。省掉一整个冷启动会话（实测 develop+review 占全流程 51.5%，这一刀约省单次流程的 15-20%）；高风险需求仍走 P4 的独立 reviewer，不吃质量亏。
 - **审核与测试并行**（仅 P4）：reviewer 与 tester 都不改源码、互不依赖，拿到开发结论后同时派发，不要串行——wall-clock 上唯一能省掉一整段的地方。
-- **返工最多 1 轮**：退回门禁按档位取——P2/P3 看 tester 的两段产出（测试失败**或**审核「需修改」都退回 developer），P4 看独立 reviewer 的结论。退回后同一阶段最多返工 1 轮，第 2 轮仍不通过就停下向用户汇报——每轮返工都是两个全新的冷启动会话。
+- **返工最多 1 轮**：测试失败或审核「需修改」都退回开发。P4 等两个并行结果都到齐再返工，返工后重新审核和测试。第 2 轮仍不通过就停下汇报。
+- **分析后无需改动**：未派发阶段标记为「跳过：无需改动」并关闭，不生成通过记录。
 - **无效阶段不建卡**：`P0` 只登记一张根卡作记录，不建子卡也不启动（启动会白开一个冷启动会话且无事可做）；`P1` 的根卡 prompt 明确写「只有一个阶段，拿到结论就收尾，需要动手时先确认」，且不会提到不存在的开发/审核阶段。
 
 | 预设 id | 名称 | 读 | 写 | 终端 | 委派 |
@@ -225,7 +226,7 @@ devflow_team({ requirement: '<需求原文>', pipeline: 'P2', title?, notes?, st
 `devflow_team` 的参数：
 
 ```text
-devflow_team({ requirement, pipeline, title?, notes?, start? })
+devflow_team({ pipeline, requirement?, rootTaskId?, title?, notes?, start? })
 ```
 
 - `requirement` 必填；根卡标题默认取它第一行（去掉「新需求」「需求：」之类前缀，截 60 字）；
@@ -237,7 +238,7 @@ devflow_team({ requirement, pipeline, title?, notes?, start? })
 - `P0` 返回 `reason: 'direct'`、`tasks: []`、`started: false`——主控应在本会话直接做完，不派发 subagent；
 - 看板未启用时返回 `reason: 'board-unavailable'`，不抛错；缺本条档位用到的预设时会 `warnings` 提示，缺 `liangshen` 时返回 `orchestrator-preset-missing` 且**不启动**，避免起一个跑不起来的主控卡。
 
-**升档**：判低了不用重来。推进中发现要升级，直接再调一次 `devflow_team` 用更高档位补卡即可（看板按 `parentId` 追加子卡）。
+**续建和升档**：根卡与子卡均未执行时，可传 `devflow_team({ rootTaskId: '<原根卡 ID>', pipeline: 'P4', start: false })`，在同一根卡下补齐阶段。省略 `rootTaskId` 一律新建；已经执行的根卡不支持原地升档。建卡或启动失败时，也可直接在看板重试原卡。
 
 手工路径仍然保留：切到 **DevFlow 主控** 后直接说需求，主控判档并分派；也可以单独切到某个角色只做一段（这条路不进看板，看不到阶段进度）。分派细节与每段的交接契约见 `devflow-team` skill（用户显式发起协作时由主控加载，也可手动触发）。
 

@@ -305,7 +305,7 @@ test('角色 persona 写明不可提交与自身工具边界', { skip }, () => {
   for (const role of ROLES) assert.ok(orchestrator.includes(role), `orchestrator persona omits ${role}`)
 })
 
-test('批次 4 persona 契约：中断止损 / git 白名单 / 回填轮次与核对', () => {
+test('批次 4 persona 契约：中断止损 / git 白名单 / 回填轮次与核对', { skip }, () => {
   // 主控：interrupt 只允许在超预算 1.5 倍时使用，提前打断是白付
   const orchestrator = pluginNamed(ORCHESTRATOR, '@deepseek-ai/dsh-persona').config.prefix
   assert.match(orchestrator, /1\.5 倍/, 'liangshen persona 应写明超预算 1.5 倍才可 interrupt')
@@ -319,6 +319,11 @@ test('批次 4 persona 契约：中断止损 / git 白名单 / 回填轮次与�
   for (const banned of ['git commit', 'git push', 'git checkout', 'git restore', 'git reset', 'git clean']) {
     assert.match(developer, new RegExp(banned.replace(/ /g, ' ')), `白名单应明确禁止 ${banned}`)
   }
+})
+
+test('主控 P4 等待审核与测试，跳过子卡不生成通过记录', () => {
+  assert.match(patchText, /P4 等审核和测试都结束再决定。测试失败或审核「需修改」/)
+  assert.match(patchText, /跳过：无需改动.*move-done.*不写执行结果/)
 })
 
 test('提交是可单独禁用的 Host 行，入口在包导出与发布清单中', { skip }, () => {
