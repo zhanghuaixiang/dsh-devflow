@@ -5,6 +5,7 @@ import { createCommitCommandHandler, createReviewCommandHandler, createTeamComma
 import { formatCommitMessage } from '../src/changes/commit.js'
 import { apply as applyMain } from '../index.js'
 import { apply as applyCommit } from '../commit-plugin.js'
+import { createCommandAuth } from '../src/command-auth.js'
 
 // Mirror the two independent Host rows declared by the bundle.
 function apply(ctx, config = {}) {
@@ -151,7 +152,8 @@ test('index 注册 /devflow-review 与 /devflow_commit，并注册三个工具',
   assert.ok(tools.some(entry => entry.tool.name === 'impact_analyze'))
   assert.ok(tools.some(entry => entry.tool.name === 'devflow_commit'))
   assert.ok(tools.some(entry => entry.tool.name === 'devflow_team'))
-  assert.equal(commands.length, 3)
+  assert.equal(commands.length, 4)
+  assert.ok(commands.some(command => command.name === 'devflow-commit'))
   assert.ok(commands.some(command => command.name === 'devflow-review'))
   assert.ok(commands.some(command => command.name === 'devflow-team'))
   const commit = commands.find(command => command.name === 'devflow_commit')
@@ -377,7 +379,7 @@ test('主插件关闭时提交插件仍能独立注册且保留角色门控', ()
   applyMain(context, { enabled: false })
   applyCommit(context)
   assert.deepEqual([...tools.keys()], ['devflow_commit'])
-  assert.deepEqual([...commands.keys()], ['devflow_commit'])
+  assert.deepEqual([...commands.keys()], ['devflow_commit', 'devflow-commit'])
   assert.deepEqual([...skills.keys()], ['devflow-commit'])
   assert.deepEqual([...sections.keys()], ['devflow-commit'])
   assert.match(sections.get('devflow-commit').text(), /只有用户显式发送斜杠指令/)
@@ -411,7 +413,6 @@ test('提交入口提示统一限定为显式斜杠指令，不接受自然语�
     assert.match(text, /\/devflow-commit/)
     assert.match(text, /普通聊天提及“提交”/)
     assert.match(text, /自然语言要求提交但没有/)
-    assert.match(text, /确认重试/)
     assert.doesNotMatch(text, /用户明确要求提交时|用户明确说“提交”|用户明确要求"提交"/)
   }
 })
@@ -438,9 +439,79 @@ test('显式下划线与连字符指令注入提示并保留确认及回退流�
     assert.match(text, /显式斜杠指令/)
     assert.match(text, /不要传 confirmed:true/)
     assert.match(text, /needsConfirmation/)
-    assert.match(text, /仅用户选择【是】后带 confirmed:true 重试/)
+    assert.match(text, /无法弹窗，本次不提交/)
     assert.match(text, /选择【否】则结束本次提交/)
   }
+})
+
+test('宿主命令授权只对同一 Agent 生效，消费后拒绝重放', async () => {
+  const { context, tools, commands } = registrationContext()
+  const get = context.get
+  let boardReads = 0
+  context.get = name => {
+    if (name !== 'taskBoard') return get(name)
+    boardReads++
+    return undefined
+  }
+  apply(context)
+  const team = tools.get('devflow_team').tool
+  const commit = tools.get('devflow_commit').tool
+  const messages = []
+  const agent = { steer: message => messages.push(message) }
+  const exec = { agent }
+  await assert.rejects(team.execute({ requirement: '加登录页', pipeline: 'P2' }, exec), /未授权/)
+  await assert.rejects(commit.execute({ type: 'feature', id: 'BASE3.2.1', confirmed: true }, exec), /未授权/)
+  assert.equal(boardReads, 0)
+  const handler = commands.get('devflow-team').handler
+  assert.equal((await handler({ rawInput: 'P2 加登录页', agent })).kind, 'error')
+  assert.equal(messages.length, 0)
+  assert.equal((await handler({ commandId: 'host-command', rawInput: ' P2 加登录页', agent })).kind, 'success')
+  const commandToken = messages[0].content[0].text.match(/commandToken: '([^']+)'/)[1]
+  await assert.rejects(team.execute({ commandToken }, { agent: {} }), /未授权/)
+  const result = await team.execute({ commandToken, pipeline: 'P4' }, exec)
+  assert.equal(result.reason, 'board-unavailable')
+  assert.ok(boardReads > 0)
+  await assert.rejects(team.execute({ commandToken }, exec), /未授权/)
+})
+
+test('续建必须从斜杠命令指定原根卡和档位', () => {
+  assert.deepEqual(parseTeamInvocation(' P4 --root root-123'), { pipeline: 'P4', rootTaskId: 'root-123' })
+  assert.ok(parseTeamInvocation('--root root-123').error)
+})
+
+test('主插件不挂载看板自动展开入口', () => {
+  const { context } = registrationContext()
+  let registered = 0
+  context.inject = (services, callback) => {
+    if (!services.includes('taskBoard')) return
+    callback({ taskBoard: { apply() {}, registerExtension() { registered++ } } })
+  }
+  applyMain(context)
+  assert.equal(registered, 0)
+})
+
+test('提交授权绑定类型和编号，不能把模型的确认参数传给执行器', async () => {
+  const { context, tools, commands } = registrationContext()
+  applyCommit(context)
+  const tool = tools.get('devflow_commit').tool
+  assert.equal(Object.hasOwn(tool.parameters.properties, 'confirmed'), false)
+  const handler = commands.get('devflow-commit').handler
+  let message
+  const agent = { steer: value => { message = value } }
+  assert.equal((await handler({ rawInput: 'feature BASE3.2.1', agent })).kind, 'error')
+  assert.equal(message, undefined)
+  assert.equal((await handler({ commandId: 'host-command', rawInput: ' feature BASE3.2.1', agent })).kind, 'success')
+  assert.match(message.content[0].text, /commandToken: '[a-f0-9-]+'/)
+
+  const auth = createCommandAuth('/devflow-commit', (input, parsed) => ({ ...input, ...parsed }))
+  const protectedTool = auth.protect({
+    parameters: { properties: { confirmed: { type: 'boolean' } }, required: [] },
+    execute: input => input,
+  })
+  const commandToken = auth.issue(agent, { type: 'feature', id: 'BASE3.2.1' })
+  assert.deepEqual(await protectedTool.execute({
+    commandToken, confirmed: true, type: 'bugfix', id: 'other',
+  }, { agent }), { type: 'feature', id: 'BASE3.2.1' })
 })
 
 test('两个插件均关闭时不注册任何功能', () => {

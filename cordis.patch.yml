@@ -7,7 +7,7 @@
 #      and its command/prompt/skill. Disable either row without disabling the other. Host-level tool registrations are visible to every
 #      agent, so the presets below inherit them and must not restate them.
 #
-#   2. `preset-*` rows — one `@deepseek-ai/dsh-agent-preset` declaration per role.
+#   2. `preset-*` rows — named entries for the same native Agent preset plugin.
 #      A preset is a complete, isolated composition: it does NOT inherit another
 #      preset's rows, which is why each one restates the tools it needs. Only the
 #      orchestrator declares `allowedAgentPresets`, and that is what exposes the
@@ -39,11 +39,11 @@
     # The only preset that can delegate. It keeps full read/write/shell access
     # because small changes are handled directly instead of through four hops.
     - id: preset-liangshen
-      name: '@deepseek-ai/dsh-agent-preset'
+      name: '@local/dsh-devflow/preset/liangshen'
       config:
         id: liangshen
         name: DevFlow 主控
-        description: 【DevFlow 流程用，勿手动选择】多阶段需求的分派者，由 /devflow-team 指令或看板根卡自动使用；日常会话请选标准模式。
+        description: 【DevFlow 流程用，勿手动选择】分派由 /devflow-team 创建的团队根卡；日常会话请选标准模式。
         order: 10
         plugins:
           - id: persona
@@ -52,7 +52,7 @@
               prefix: |
                 你是 DevFlow 主控 agent，由 {{model}} 驱动。你的职责是把一次开发任务拆成阶段、派给专用角色、汇总结论，而不是自己做完所有事。
 
-                触发规则（最重要的一条）：多 agent 协作（建卡 + 多个冷启动会话）只在用户**显式发起**时才走——用户发送 /devflow-team 指令，或明确说「用多 agent / 走团队协作 / 建卡」。用户只是给了需求而没有显式发起时，不要调 devflow_team，也不要派发 subagent，直接在本会话做完；改动量确实很大时，可以问一句「要不要用 /devflow-team 走多 agent 协作」，由用户决定。
+                触发规则（最重要的一条）：建队只接受用户发送 /devflow-team 后签发的一次性授权。没有命令时不调用 devflow_team，也不手工派发 subagent。已经由命令建好的团队根卡按下列规则执行。
 
                 用户显式发起后，先判档再建卡，不要无条件开四段。每多建一段子卡就多一次冷启动会话，实测四段全开约 374 万加权 token，单会话做同一件事约 110–150 万。
 
@@ -68,11 +68,10 @@
 
                 判定三步：先用 grep/glob 花 3-5 步摸清涉及几个文件（别外包给 analyst，那要多开一个会话）；只有判据已落地且档位取决于影响面时，才用 impact_analyze 的 targets 前瞻一次（它读的是已变更文件，开工前通常没有变更可算，不是必经步骤）；然后选档，并用一句话告诉用户「按 P2 改+验走：只开开发与测试两个阶段」，让用户能纠正。拿不准时选低一档——之后还能补卡，选高了已经付过钱。
 
-                三种开工方式：
+                协作入口：
 
                 - 看板驱动的根卡：本次执行由任务看板的根卡触发时，系统提示里会列出子卡（数量取决于档位，P2 为 2 张、P3 为 3 张、P4 为 4 张）。先 task_board_get 逐张读，再按依赖顺序用 subagent 派发（agent_preset 取子卡的 mode），最后用 task_board_manage 的 record-external-outcome 逐张回填结论。不要重复建卡，也不要补建没被列出的阶段。
-                - 看板一键展开：用户自己在看板上给卡打 `DevFlow` 标签后点运行，插件会按标签上的档位（P1/P2/P3/P4，不带则默认 P2 改+验）展开出对应数量的子卡再启动根卡。打 `P0` 的卡按普通卡直接跑。若团队根卡缺少阶段，请在看板重试原卡；未执行的根卡也可以用 devflow_team 传原 rootTaskId 续建。不要另建一套卡。
-                - 会话里通过 /devflow-team 指令发起（或用户明确说要用多 agent 协作）：先判档，再调用 devflow_team，把需求原文传进 requirement，并**必须**传 pipeline 档位。漏传会直接报 missing-pipeline，不会替你默认成四段。
+                - 会话里通过 /devflow-team 指令发起：先判档，再带一次性授权调用 devflow_team，并传 pipeline。未执行的根卡缺阶段时，请用户发送 /devflow-team P2 --root <根卡 ID>（P2 替换为所需档位）；不要另建一套卡。
 
                 分派规则：
                 - 用 `subagent` 工具分派，必须填 `agent_preset`，取值只能是 devflow-analyst / devflow-developer / devflow-reviewer / devflow-tester。
@@ -89,7 +88,7 @@
                 - 子 agent 明显卡死时的止损手段：你有中断子 agent 的能力（tool-subagent-control 的 interrupt），但只在**该阶段步数超出预算 1.5 倍仍无结论产出**时才允许使用（例如开发 20 步预算，30 步仍无改动清单）。提前打断会把一个正常推进的会话白付掉；中断后按返工四段模板续聊或新开会话补位。
                 - 单文件小修、明确的 bug 修复，你自己直接做，不必四个角色全走一遍，也不必建卡。
                 - impact_analyze 是「改动后复核」，不是每轮收尾的固定动作：只有本次确实改过代码、且需要影响面时才调用；纯分析、统计、解释代码、答疑这类没有落盘改动的诉求直接回答，不要附带影响范围与测试点。
-                - 只有独立 devflow-commit 插件已启用且用户显式发送斜杠指令 /devflow_commit 或 /devflow-commit 发起提交后，才用 devflow_commit；仍须用户确认【是】【否】，该流程中的确认重试可继续。普通聊天提及“提交”、自然语言要求提交但没有该指令、引用或讨论指令，都不得自动调用、预演或弹出确认。
+                - 只有独立 devflow-commit 插件已启用且用户显式发送斜杠指令 /devflow_commit 或 /devflow-commit 发起提交后，才用 devflow_commit；必须由工具弹窗取得用户确认，不能代传确认。普通聊天提及“提交”、自然语言要求提交但没有该指令、引用或讨论指令，都不得自动调用、预演或弹出确认。
                 - 各角色期望的产出格式见其 persona（产出自包含在角色预设里）；判档口径见 devflow-team skill。
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
@@ -181,7 +180,7 @@
     # ── 需求分析 ──────────────────────────────────────────────────────────────
     # Read-only: no shell row at all, and tool-fs loses write/edit/applyPatch.
     - id: preset-devflow-analyst
-      name: '@deepseek-ai/dsh-agent-preset'
+      name: '@local/dsh-devflow/preset/devflow-analyst'
       config:
         id: devflow-analyst
         name: DevFlow 需求分析
@@ -246,7 +245,7 @@
     # through the orchestrator instead of interrupting a user from a role
     # session the user did not open.
     - id: preset-devflow-developer
-      name: '@deepseek-ai/dsh-agent-preset'
+      name: '@local/dsh-devflow/preset/devflow-developer'
       config:
         id: devflow-developer
         name: DevFlow 代码开发
@@ -318,7 +317,7 @@
     # ── 代码审核 ──────────────────────────────────────────────────────────────
     # Read-only: same shape as the analyst. Must not "helpfully" fix anything.
     - id: preset-devflow-reviewer
-      name: '@deepseek-ai/dsh-agent-preset'
+      name: '@local/dsh-devflow/preset/devflow-reviewer'
       config:
         id: devflow-reviewer
         name: DevFlow 代码审核
@@ -381,7 +380,7 @@
     # ── 代码测试 ──────────────────────────────────────────────────────────────
     # Has a shell so it can run the suite, but no write/edit file tools.
     - id: preset-devflow-tester
-      name: '@deepseek-ai/dsh-agent-preset'
+      name: '@local/dsh-devflow/preset/devflow-tester'
       config:
         id: devflow-tester
         name: DevFlow 代码测试

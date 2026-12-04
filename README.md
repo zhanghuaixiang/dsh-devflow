@@ -7,7 +7,7 @@ DSH 插件：调用一次 `impact_analyze`，直接返回**改动影响范围 + 
 - **触发**：`impact_analyze` 是「改动后复核」动作，只有本次会话确实改过代码、且用户要看影响面时才执行（说“看影响面”或发送 `/devflow-review`）。纯分析、统计、解释代码、答疑这类没有落盘改动的诉求直接回答，不会附带测试点与影响范围；工作区干净时返回 `noChanges` 并明确说明没有可分析对象；
 - **输出**：一句话结论、主要影响、建议先跑的测试、按需生成的测试点（最多 8 条）、不确定项；
 - **提交**：`devflow_commit` 自动总结 + 规范提交信息 + fetch/rebase（可选 push），冲突现场交给 Agent；
-- **团队**：`devflow_team` 把一条需求变成看板上的根卡 + 该档位的角色子卡并启动，不需要先切预设。**只在用户显式发起时触发**——发送 `/devflow-team [P0-P4] <需求原文>` 指令；平时给需求 Agent 在本会话直接完成，不会自动建卡。也可以给看板卡打 `DevFlow`（可再打 `P1`–`P4`）标签后点运行，一键展开。**先判档再开卡**：P0 直做 / P1 只分析 / P2 改+验 / P3 标准 / P4 全量，不再无条件跑四个角色（四段全开实测约 374 万加权 token，单会话约 110–150 万）。
+- **团队**：发送 `/devflow-team [P0-P4] <需求原文>` 后，DevFlow 才会在看板建卡并启动协作。普通聊天和看板标签不会自动建队。
 
 ## 使用方式
 
@@ -125,14 +125,14 @@ DevFlow：风险 中｜变更 3 个文件｜影响 7 处｜测试点 4 条
 
 独立提交插件也接受 `config.enabled: false`；分析参数（ignore、limits、cache 等）需在该行单独配置，不再继承主插件配置。更新已安装的 bundle 后重新加载 Host，使新增插件行生效。
 
-只有用户显式发送 `/devflow_commit` 或 `/devflow-commit` 斜杠指令发起提交后，Agent 才调用 `devflow_commit`。普通聊天提及“提交”、自然语言要求提交但没有指令、引用或讨论指令，都不会自动触发工具、预演或确认；已有指令发起的流程中的确认重试可继续：
+只有用户显式发送 `/devflow_commit` 或 `/devflow-commit` 斜杠指令取得一次性授权后，Agent 才能调用 `devflow_commit`。普通聊天提及“提交”、自然语言要求提交但没有指令、引用或讨论指令，都不会触发工具、预演或确认：
 
 ```text
-devflow_commit({ type: 'feature' | 'change' | 'bugfix', id: '10086', summary?, paths?, pull?, push?, dryRun?, confirmed? })
+devflow_commit({ commandToken, type: 'feature' | 'change' | 'bugfix', id: '10086', summary?, paths?, pull?, push?, dryRun? })
 ```
 
 - 提交信息固定为 `<type>#<id> <summary>`，`id` 允许点号（如 `BASE3.2.1`）；省略 `summary` 时按改动自动总结；
-- **提交前弹出【是】【否】**：选【是】才执行；选【否】不碰 git；无法弹窗时返回 `needsConfirmation`，用 `ask_user_question` 询问后带 `confirmed:true` 重试；
+- **提交前弹出【是】【否】**：选【是】才执行；选【否】或无法弹出确认窗口时不提交；
 - 顺序：`fetch` → `stash` → `rebase` → `stash pop` → 本地 `commit` →（可选）`push`；
 - 冲突时**保留 rebase 现场**并返回冲突文件，由 Agent 解决（`git add` → `git rebase --continue` → `git stash pop`），工具不自动改代码；放弃则 `git rebase --abort && git stash pop`；
 - 敏感文件（`.env`、密钥、证书）不会进入提交；rename 会同时暂存旧路径；
@@ -163,33 +163,19 @@ devflow_commit({ type: 'feature' | 'change' | 'bugfix', id: '10086', summary?, p
 
 判档由主控在**建卡前**做：先花 3–5 步 `grep`/`glob` 摸清涉及几个文件，判据已落地时用 `impact_analyze` 的 `targets` 做前瞻核验，然后选最低够用的一档，并用一句话告诉你「按 P2 改+验走：只开开发与测试两个阶段」，方便你纠正。**拿不准时往下选**——之后还能补卡，选高了已经付过钱。
 
-**你不需要切换预设，有两种开工方式，用的是同一套卡树和同一套分派逻辑。两种方式都需要你显式发起：只在 /devflow-team 指令或看板标签触发，平时给需求不会自动建卡。**
+**不需要切换预设。只有发送 `/devflow-team` 才能建队。**
 
-### 方式一：/devflow-team 指令（显式发起，Agent 调工具）
+### /devflow-team 指令
 
 发送 `/devflow-team <需求原文>`，或带档位 `/devflow-team P2 <需求原文>`。Agent 判档（指令带了档位就跳过判档）后调用 `devflow_team`：
 
 ```text
-devflow_team({ requirement: '<需求原文>', pipeline: 'P2', title?, notes?, start? })
+devflow_team({ commandToken, requirement: '<需求原文>', pipeline: 'P2', title?, notes?, start? })
 ```
 
-### 方式二：看板上点（一键展开）
+看板可运行已经建好的根卡，但添加 `DevFlow` 标签不会自动展开角色。
 
-在任务看板建一张卡，给它打上 **`DevFlow`** 标签，然后点**运行**。卡片会被自动展开成根卡 + 该档位的角色子卡，并重新交给看板启动。你只按了一次 Run，不需要先建子卡、也不需要选预设。
-
-档位用标签声明：
-
-- 只打 `DevFlow` → 默认 `P2`（开发 + 测试，2 张）；
-- 再加 `P1` / `P2` / `P3` / `P4` 标签 → 走对应档位；
-- 打 `P0` → **不拦截**，卡片按普通卡直接跑（P0 本来就不需要子卡）。
-
-看板入口是在你点 Run 那一刻触发的，**那时还没有任何模型思考**，所以它无法替你判断档位——判断只能由你用标签做，或由主控在会话里用 `devflow_team` 做。
-
-不带 `DevFlow` 标签的卡完全不受影响，仍按普通卡运行。
-
-两条路建出来的树遵循同一套定义。看板会确认当前档位的角色齐全才启动；建卡或启动失败后可重试原卡，已有子卡会保留。
-
-### 两种方式共用的行为
+### 建卡与派发
 
 这两种方式都一次做完四件事：
 
@@ -226,7 +212,7 @@ devflow_team({ requirement: '<需求原文>', pipeline: 'P2', title?, notes?, st
 `devflow_team` 的参数：
 
 ```text
-devflow_team({ pipeline, requirement?, rootTaskId?, title?, notes?, start? })
+devflow_team({ commandToken, pipeline, requirement?, rootTaskId?, title?, notes?, start? })
 ```
 
 - `requirement` 必填；根卡标题默认取它第一行（去掉「新需求」「需求：」之类前缀，截 60 字）；
@@ -238,20 +224,7 @@ devflow_team({ pipeline, requirement?, rootTaskId?, title?, notes?, start? })
 - `P0` 返回 `reason: 'direct'`、`tasks: []`、`started: false`——主控应在本会话直接做完，不派发 subagent；
 - 看板未启用时返回 `reason: 'board-unavailable'`，不抛错；缺本条档位用到的预设时会 `warnings` 提示，缺 `liangshen` 时返回 `orchestrator-preset-missing` 且**不启动**，避免起一个跑不起来的主控卡。
 
-**续建和升档**：根卡与子卡均未执行时，可传 `devflow_team({ rootTaskId: '<原根卡 ID>', pipeline: 'P4', start: false })`，在同一根卡下补齐阶段。省略 `rootTaskId` 一律新建；已经执行的根卡不支持原地升档。建卡或启动失败时，也可直接在看板重试原卡。
-
-手工路径仍然保留：切到 **DevFlow 主控** 后直接说需求，主控判档并分派；也可以单独切到某个角色只做一段（这条路不进看板，看不到阶段进度）。分派细节与每段的交接契约见 `devflow-team` skill（用户显式发起协作时由主控加载，也可手动触发）。
-
-要求看板已启用；未启用时 `devflow_team` 会返回中文说明，不会抛错，看板一键入口也不会挂载（卡片按普通卡运行）。
-
-`devflow_team` 是**显式触发**的工具：只在你发送 `/devflow-team` 指令、或明确要求多 agent 协作时由 Agent 调用。平时给需求 Agent 在本会话直接完成——它可以在改动量确实很大时问你要不要 `/devflow-team`，但不会自动建卡。
-
-看板入口的技术细节（想知道为什么是「接管一次再启动」）：
-
-- 看板的 `startRun` 会先快照任务列表、再问拦截器、然后**用旧快照重建**列表。所以在拦截器里同步建子卡会被覆盖掉。因此拦截器回 `{ kind: 'external' }` 接管本次启动（卡进入 `running` 但不写执行记录），然后在拦截器外建好子卡、重写根卡 prompt、再对根卡发起一次 `run`——这一趟根卡已有未完成子卡，看板自己就会强制 `liangshen`。
-- `P0` 标签的卡直接在拦截器里返回 `undefined`，完全不接管。
-- 这条路径不打开会话、不伪造执行记录，只建卡 + 重新请求启动。
-- 建卡失败时会把卡标成 `failed`，不会让它停在 `running` 假装在跑。
+**续建和升档**：根卡与子卡均未执行时，发送 `/devflow-team P4 --root <原根卡 ID>`，在同一根卡下补齐阶段。同档续建则传原档位。已经执行的根卡不能原地升档。
 
 注意事项：
 

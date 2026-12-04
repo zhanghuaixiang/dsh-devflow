@@ -424,7 +424,7 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
       '发布一条新需求到多 agent 协作流程：按流水线在看板建根卡与对应数量的角色子卡并启动，由 liangshen 主控用 subagent 按序派发。'
       + 'pipeline 决定建几张卡：P0 直做（0 张，自己在会话里做完）/ P1 只分析（1 张）/ P2 改+验（2 张）/ P3 标准（3 张）/ P4 全量（4 张）。'
       + '先判断需求属于哪一档再调用，不要一律用 P4。'
-      + '只在用户显式发起（发送 /devflow-team 指令，或明确说要用多 agent 协作/建卡）时调用；'
+      + '只在用户显式发起（发送 /devflow-team 指令）时调用；'
       + '用户只是给了需求而没有显式发起时，不要调用，在本会话直接完成。',
     parameters: {
       type: 'object',
@@ -497,7 +497,7 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
 
       const board = await resolveBoard(getBoard)
       if (!board) {
-        return failed('board-unavailable', '任务看板未启用，无法建卡。请先在设置里打开任务看板，或改用 subagent 手动分派。')
+        return failed('board-unavailable', '任务看板未启用，无法建卡。请先在设置里打开任务看板。')
       }
 
       const presetFailure = teamPresetFailure(getPresets, roles)
@@ -583,7 +583,7 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
         } catch (error) {
           markRootFailed(board, rootTaskId, initiator)
           return {
-            ...failed('board-refused', `${error?.message ?? String(error)}。已建成的子卡保留在看板上；请在看板重试原卡，或传 rootTaskId 续建。`),
+            ...failed('board-refused', `${error?.message ?? String(error)}。已建成的子卡保留在看板上；请发送 /devflow-team ${pipeline} --root ${rootTaskId}（rootTaskId）续建。`),
             pipeline,
             rootTaskId,
             rootTitle: title,

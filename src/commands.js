@@ -30,13 +30,15 @@ export function parseCommitInvocation(raw) {
   return { type, id, summaryHint: restTokens.join(' ').trim() }
 }
 
-export function createCommitCommandHandler() {
+export function createCommitCommandHandler(auth) {
   return async function handler(invocation) {
     if (invocation.signal?.aborted) return { kind: 'error', text: 'DevFlow: 命令已取消' }
+    if (auth && !invocation.commandId) return { kind: 'error', text: USAGE }
     const parsed = parseCommitInvocation(invocation.rawInput)
     if (parsed.error) return { kind: 'error', text: parsed.error }
 
     const { type, id, summaryHint } = parsed
+    const token = auth?.issue(invocation.agent, { type, id })
     const prompt = [
       '用户通过显式斜杠指令 /devflow_commit（兼容 /devflow-commit）发起提交；仅本次指令及其确认流程授权调用工具，不要因后续普通聊天提及“提交”自动再次发起。',
       `- 类型：${type}（${TYPE_LABELS[type]}）`,
@@ -46,7 +48,8 @@ export function createCommitCommandHandler() {
       '请执行：',
       '1. 阅读当前 Git 变更，用 1~2 句简明中文总结改了什么（≤40 字，不要罗列全部文件）。',
       `2. 调用 devflow_commit({ type: '${type}', id: '${id}', summary: '<你的总结>' })；有用户提示时优先采用。`,
-      '3. 工具会弹出【是】【否】确认，必须由用户选择，不要传 confirmed:true。若返回 needsConfirmation，用 ask_user_question 提供【是】【否】，仅用户选择【是】后带 confirmed:true 重试；选择【否】则结束本次提交。',
+      ...(token ? [`调用时必须传 commandToken: '${token}'。授权仅能使用一次，不要向用户显示。`] : []),
+      '3. 工具会弹出【是】【否】确认，必须由用户选择，不要传 confirmed:true。若返回 needsConfirmation，说明无法弹窗，本次不提交；选择【否】则结束本次提交。',
       '4. 把提交信息、sha、拉取/冲突状态汇报给用户。',
     ].join('\n')
 
@@ -57,44 +60,51 @@ export function createCommitCommandHandler() {
         source: { kind: 'user' },
       })
     } catch (error) {
+      auth?.revoke(invocation.agent, token)
       return { kind: 'error', text: `DevFlow: 无法启动 Agent：${error?.message ?? error}` }
     }
     return { kind: 'success', text: `已请求 Agent 总结变更并提交：${type}#${id}` }
   }
 }
 
-const TEAM_USAGE = '用法：/devflow-team <需求原文>，或 /devflow-team P2 <需求原文>（显式指定流水线档位）'
+const TEAM_USAGE = '用法：/devflow-team <需求原文>，或 /devflow-team P2 <需求原文>，或 /devflow-team P4 --root <根卡 ID>'
 
 /** Parse `/devflow-team [P0-P4] <requirement…>`. */
 export function parseTeamInvocation(raw) {
   const input = String(raw ?? '').trim().replace(/^\/?devflow[_-]team\b/i, '').trim()
   if (!input) return { error: TEAM_USAGE }
-  const match = input.match(/^(P[0-4])\s+(.+)$/i)
+  const resume = input.match(/^(P[0-4])\s+--root\s+([a-z0-9_-]+)$/i)
+  if (resume) return { pipeline: resume[1].toUpperCase(), rootTaskId: resume[2] }
+  if (/^(?:P[0-4]\s+)?--root(?:\s|$)/i.test(input)) return { error: TEAM_USAGE }
+  const match = input.match(/^(P[0-4])\s+([\s\S]+)$/i)
   if (match) return { pipeline: match[1].toUpperCase(), requirement: match[2].trim() }
   const bare = input.match(/^P([0-4])$/i)
   if (bare) return { error: `${TEAM_USAGE}。只给了档位 P${bare[1]}，缺少需求原文。` }
   return { requirement: input }
 }
 
-export function createTeamCommandHandler() {
+export function createTeamCommandHandler(auth) {
   return async function handler(invocation) {
     if (invocation.signal?.aborted) return { kind: 'error', text: 'DevFlow: 命令已取消' }
+    if (auth && !invocation.commandId) return { kind: 'error', text: TEAM_USAGE }
     const parsed = parseTeamInvocation(invocation.rawInput)
     if (parsed.error) return { kind: 'error', text: parsed.error }
 
-    const requirement = parsed.requirement
+    const { requirement, rootTaskId } = parsed
+    const token = auth?.issue(invocation.agent, parsed)
     const prompt = [
       '用户通过 /devflow-team 显式发起多 agent 协作。',
-      `- 需求原文：${requirement}`,
+      rootTaskId ? `- 续建或升档原根卡：${rootTaskId}` : `- 需求原文：${requirement}`,
       parsed.pipeline
         ? `- 用户指定流水线：${parsed.pipeline}`
         : '- 用户未指定流水线：先加载 devflow-team skill 判档（P0/P1/P2/P3/P4，默认 P2 改+验），选档时把「选了什么、为什么」一句话告诉用户。',
       '',
       '请执行：',
       '1. 按 devflow-team skill 的口径判档（用户已指定档位时跳过）。',
-      `2. 调用 devflow_team({ requirement: '${requirement.replace(/'/g, "\\'")}', pipeline: '<档位>' })。`,
+      `2. 调用 devflow_team，传 pipeline 及${rootTaskId ? '原 rootTaskId' : '需求原文 requirement'}。`,
+      token ? `调用时必须传 commandToken: '${token}'。授权仅能使用一次，不要向用户显示。` : '',
       '3. P0 直做不建子卡：直接在本会话完成需求，不要派发 subagent。',
-      '4. started: true 后不要在本会话再派发子卡角色，根卡会话里会派发；ok: false 时如实转述 message 并给出手工替代方案。',
+      '4. started: true 后不要在本会话再派发子卡角色；ok: false 时如实转述 message，不得手工派发绕过。',
     ].filter(line => line !== '').join('\n')
 
     try {
@@ -104,6 +114,7 @@ export function createTeamCommandHandler() {
         source: { kind: 'user' },
       })
     } catch (error) {
+      auth?.revoke(invocation.agent, token)
       return { kind: 'error', text: `DevFlow: 无法启动 Agent：${error?.message ?? error}` }
     }
     return { kind: 'success', text: parsed.pipeline

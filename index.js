@@ -1,7 +1,7 @@
 import { createImpactTool } from './src/tool.js'
 import { createReviewCommandHandler, createTeamCommandHandler } from './src/commands.js'
 import { createTeamEntryTool } from './src/team.js'
-import { createBoardEntryExtension } from './src/board-entry.js'
+import { createCommandAuth } from './src/command-auth.js'
 import { resolveConfig } from './src/config.js'
 import { registerUnknownToolGuard } from './src/unknown-tool-guard.js'
 
@@ -33,7 +33,7 @@ const PROMPT_TEXT = [
   '用户发送 /devflow-team 时：先按 devflow-team skill 判档（指令可带 P0-P4 显式指定，省略时默认 P2 改+验），再调 devflow_team；P0 直做不建子卡。',
   'devflow_team 返回 started: true 后，本会话不要自己再派发子卡里的角色——根卡会话里会派发；只在用户追问时用 task_board_get 查看进度。',
   'devflow_team 返回 P0 直做（reason: direct）时，不建子卡也不要派发 subagent，直接在本会话完成需求。',
-  'devflow_team 返回 ok: false 时，把 message 如实转述给用户，并给出手工替代方案（切换预设到 DevFlow 主控后由主控用 subagent 分派）。',
+  'devflow_team 返回 ok: false 时，把 message 如实转述给用户；不得绕过授权手工分派。',
   '工具调用纪律：tools 清单里的 name 字段是唯一的工具名，逐字照抄，不要从目录文案或说明里拼词（没有名为 skillskill 或 skilltool 的工具）；加载 skill 用 skill 工具，name 参数传 skill 的名字（如 devflow-team）。',
 ].join('\n')
 
@@ -49,8 +49,7 @@ const TEAM_SKILL_CONTENT = `# DevFlow 团队编排手册
 
 **用户直接给需求 ≠ 要建卡。** 多 agent 协作（\`devflow_team\` 建卡 + 多个冷启动会话）只在以下情况触发：
 
-- 用户发送了 \`/devflow-team\` 指令（可以带 P0-P4 显式档位）；
-- 用户明确说「用多 agent / 走团队协作 / 建卡」这类字眼。
+- 用户发送了 \`/devflow-team\` 指令（可带 P0-P4 档位），且本次工具调用持有命令签发的一次性授权。
 
 其余情况一律本会话直接做：单文件小修直接改；多文件需求也先自己做完，改完可以问一句
 「要不要用 /devflow-team 走多 agent 协作」，由用户决定。**不要因为需求大就自动建卡**——
@@ -95,7 +94,7 @@ const TEAM_SKILL_CONTENT = `# DevFlow 团队编排手册
 
 根卡尚未执行时，可以传 \`rootTaskId\` 和更高的 \`pipeline\`，在原卡补齐阶段。已经执行的根卡不能原地升档；不要再开一套卡并行做同一需求。
 
-## 三种入口
+## 协作入口
 
 **A. /devflow-team 指令（用户显式发起，推荐，全程在看板上可见）**
 
@@ -109,37 +108,8 @@ const TEAM_SKILL_CONTENT = `# DevFlow 团队编排手册
 4. 根卡会话里由你（主控）读子卡、用 \`subagent\` 逐个派发。
 
 \`pipeline\` 是必填的：漏传会直接报 \`missing-pipeline\`，不会替你默认成四段。
-用户不需要先切换预设，也不需要自己建卡。除了 A 入口（用户显式指令）与 A2 入口（用户自己点 Run），
-你没有第三个建卡理由：用户只给需求、没发指令时，本会话直接做完。
-
-**A2. 看板一键展开（用户自己点 Run）**
-
-用户也可以不看你的会话，直接在任务看板上建一张卡、打上 \`DevFlow\` 标签、点运行。
-插件会拦下这次启动，按标签上的档位建出对应数量的角色子卡，再把根卡交回看板启动（看板因此强制 \`liangshen\`），
-于是你作为主控被唤起时，子卡已经在等着你派发了。
-
-档位用标签声明：只打 \`DevFlow\` 走默认的 \`P2\`（开发+测试，2 张）；再加 \`P1\`/\`P2\`/\`P3\`/\`P4\` 标签即选对应档；
-打 \`P0\` 则不拦截，按普通卡直接跑。看板入口是在点 Run 那一刻触发的，**那时还没有任何模型思考**，
-所以它无法替你判断档位——判断只能由用户用标签做，或由你在会话里用 \`devflow_team\` 做。
-
-这条路径不需要你做什么，也不该由你触发：它是给用户自己的入口。
-你被唤起后发现根卡已有子卡，就按下面的「派发顺序与回填」正常推进。
-若根卡带有 \`DevFlow\` 标签但缺少阶段，不要另建根卡。请在看板重试原卡；尚未执行的根卡也可以用 \`devflow_team\` 传原 \`rootTaskId\` 续建。
-
-**B. 手工分派（临时的、单次的）**
-
-已经有上下文、只想跑一个角色时，直接 \`subagent\`：
-
-\`\`\`
-subagent(
-  agent_preset: 'devflow-analyst',
-  description: '分析登录改造影响面',
-  prompt: '<自包含的任务说明>'
-)
-\`\`\`
-
-一次调用立即返回 \`started subagent <name>\`，子 agent 在后台跑，完成时通知你。不要重复提交同一任务。
-这条路径不上看板，用户看不到阶段进度。
+不发指令就在本会话直接做，不得用手工派发绕过。看板可以继续运行已经建好的根卡，但标签不会自动建队。
+未执行的根卡需要续建或升档时，由用户发送 \`/devflow-team P4 --root <根卡 ID>\`（同档续建则传原档位）。
 
 单文件小修不要建卡，你自己直接做。
 
@@ -245,7 +215,7 @@ P2/P3（子卡 prompt 带「轻量审核」段）时另含审核问题清单：�
 
 P1 只分析流水线默认就属于第二种，它的产出是结论本身，不是影响面报告。
 每一段都会真实计费，不要为了「走完流程」而补跑没建的阶段。
-只有独立 devflow-commit 插件已启用且用户显式发送斜杠指令 \`/devflow_commit\` 或 \`/devflow-commit\` 发起提交后，才调用 \`devflow_commit\`（需要 type 与需求编号，并让用户确认【是】【否】；该流程中的确认重试可继续）。普通聊天提及“提交”、自然语言要求提交但没有该指令、引用或讨论指令，都不得自动调用、预演或弹出确认。`
+只有独立 devflow-commit 插件已启用且用户显式发送斜杠指令 \`/devflow_commit\` 或 \`/devflow-commit\` 发起提交后，才调用 \`devflow_commit\`。需要一次性授权及工具弹窗确认；不得代传确认。普通聊天提及“提交”、自然语言要求提交但没有该指令、引用或讨论指令，都不得自动调用、预演或弹出确认。`
 
 const SKILL_CONTENT = `# DevFlow 汇报手册
 
@@ -297,7 +267,7 @@ impact_analyze 一次调用返回：
 5. 若用户要求补充测试场景，基于已有证据扩写，不要编造文件或行号。
 6. 明确说明：这是静态召回，不是"已证明安全"；不确定项要如实保留。
 
-提交功能由独立的 devflow-commit 插件提供；只有该插件已启用且用户显式发送斜杠指令 \`/devflow_commit\` 或 \`/devflow-commit\` 发起提交后，才使用 devflow_commit（包括该流程中的确认重试）。普通聊天提及“提交”、自然语言要求提交但没有该指令、引用或讨论指令，都不得自动调用、预演或弹出确认。`
+提交功能由独立的 devflow-commit 插件提供；只有该插件已启用且用户显式发送斜杠指令 \`/devflow_commit\` 或 \`/devflow-commit\` 发起提交后，才使用 devflow_commit。需要一次性授权及工具弹窗确认；不得代传确认。普通聊天提及“提交”、自然语言要求提交但没有该指令、引用或讨论指令，都不得自动调用、预演或弹出确认。`
 
 
 // Role presets from cordis.patch.yml. They are coordination boundaries, not a
@@ -352,38 +322,6 @@ export function hideInRolePresets(ctx) {
   return ({ agent }) => {
     const preset = presetOfAgent(ctx, agent)
     return preset === undefined || !ROLE_PRESETS.has(preset)
-  }
-}
-
-/**
- * Mount the board one-click entry.
- *
- * The board may load after DevFlow, and a profile may not have the board at all,
- * so this waits for the service instead of failing the plugin: `ctx.inject`
- * fires once `taskBoard` appears, and its disposer releases the extension if the
- * plugin unloads. A deployment without a board simply never runs this.
- *
- * @param ctx - plugin context.
- */
-function registerBoardEntry(ctx) {
-  if (typeof ctx.inject !== 'function') return
-  try {
-    ctx.inject(['taskBoard'], scope => {
-      const board = scope?.taskBoard ?? scope?.get?.('taskBoard')
-      if (!board || typeof board.registerExtension !== 'function') return
-      const extension = createBoardEntryExtension({
-        getBoard: () => board,
-        getPresets: () => ctx.get?.('agentPresets'),
-        log: message => console.warn(message),
-      })
-      try {
-        return board.registerExtension(extension)
-      } catch (error) {
-        console.warn(`[DevFlow] 看板一键入口未注册：${error?.message ?? error}`)
-      }
-    })
-  } catch (error) {
-    console.warn(`[DevFlow] 看板一键入口未注册：${error?.message ?? error}`)
   }
 }
 
@@ -450,9 +388,15 @@ export function apply(ctx, config = {}) {
   registerUnknownToolGuard(ctx)
 
   const getRoot = createRootResolver(ctx)
+  const teamAuth = createCommandAuth('/devflow-team', (args, parsed) => ({
+    ...args,
+    requirement: parsed.requirement,
+    rootTaskId: parsed.rootTaskId,
+    pipeline: parsed.pipeline ?? args.pipeline,
+  }))
 
   ctx.tools.register(createImpactTool({ config: cfg, getRoot }))
-  ctx.tools.register(createTeamEntryTool({
+  ctx.tools.register(teamAuth.protect(createTeamEntryTool({
     getBoard: boardResolver(ctx),
     getPresets: () => {
       try {
@@ -461,16 +405,14 @@ export function apply(ctx, config = {}) {
         return undefined
       }
     },
-  }), { when: hideInRolePresets(ctx) })
-
-  registerBoardEntry(ctx)
+  })), { when: hideInRolePresets(ctx) })
 
   const commands = ctx.get('commands')
   commands?.register?.({
     name: 'devflow-team',
     description: '显式发起多 agent 协作：判档、建卡、按流水线分派角色。/devflow-team [P0-P4] <需求原文>',
     input: { hint: '[P0-P4] <需求原文>' },
-    handler: createTeamCommandHandler(),
+    handler: createTeamCommandHandler(teamAuth),
   })
   commands?.register?.({
     name: 'devflow-review',
@@ -504,11 +446,11 @@ export function apply(ctx, config = {}) {
 
   ctx.get('skills')?.register?.({
     name: 'devflow-team',
-    description: 'DevFlow 团队判档手册：判断一条需求该走哪一档（P0 直做/P1 只分析/P2 改+验/P3 标准/P4 全量），三种入口与各角色工具边界。',
-    whenToUse: '只在用户显式发起多 agent 协作时（发送 /devflow-team 指令，或明确说要用多 agent/建卡）判档使用。判档建卡后的派发、回填与返工口径见 devflow-team-dispatch skill。用户只是给了需求而没显式发起时不要加载，直接在本会话完成需求。',
+    description: 'DevFlow 团队判档手册：P0 直做、P1 分析、P2 改验、P3 标准、P4 全量。',
+    whenToUse: '只在用户显式发起多 agent 协作时（发送 /devflow-team 指令）判档使用。派发、回填与返工见 devflow-team-dispatch skill。没有指令时在本会话完成需求。',
     content: TEAM_SKILL_CONTENT,
     source: 'runtime',
-    invocation: { modelInvocable: true, userInvocable: true },
+    invocation: { modelInvocable: true, userInvocable: false },
   })
 
   ctx.get('skills')?.register?.({

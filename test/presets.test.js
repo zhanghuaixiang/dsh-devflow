@@ -45,7 +45,8 @@ function parsePatch() {
 
 const patches = skip ? [] : parsePatch()
 const rows = patches.flatMap(patch => patch.insert)
-const presetRows = rows.filter(row => row.name === '@deepseek-ai/dsh-agent-preset')
+const presetModulePrefix = '@local/dsh-devflow/preset/'
+const presetRows = rows.filter(row => row.name?.startsWith(presetModulePrefix))
 const presetIds = presetRows.map(row => row.config.id)
 const ROLES = ['devflow-analyst', 'devflow-developer', 'devflow-reviewer', 'devflow-tester']
 /**
@@ -54,6 +55,23 @@ const ROLES = ['devflow-analyst', 'devflow-developer', 'devflow-reviewer', 'devf
  * literal id, so this row must carry it exactly.
  */
 const ORCHESTRATOR = 'liangshen'
+
+test('设置中的 5 个预设入口分别提供中英文角色名', () => {
+  const entries = Array.from(patchText.matchAll(/^    - id: preset-(\S+)\r?\n      name: '([^']+)'/gm))
+  assert.deepEqual(entries.map(([, id]) => id), [ORCHESTRATOR, ...ROLES])
+  const titles = ['主控', '需求分析', '代码开发', '代码审核', '代码测试']
+  const english = new Set()
+  for (const [i, [, id, specifier]] of entries.entries()) {
+    assert.equal(specifier, `${presetModulePrefix}${id}`)
+    assert.equal(import.meta.resolve(specifier), new URL('../src/preset.js', import.meta.url).href)
+    assert.throws(() => import.meta.resolve(`${specifier}/icon`), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' })
+    const title = locale => JSON.parse(readFileSync(new URL(import.meta.resolve(`${specifier}/locale/${locale}.json`)), 'utf8')).meta.title
+    assert.equal(title('zh'), `DevFlow ${titles[i]}`)
+    assert.match(title('en'), /^DevFlow \S/)
+    english.add(title('en'))
+  }
+  assert.equal(english.size, entries.length)
+})
 
 /**
  * js-yaml-free guard rails: when js-yaml is not resolvable from this workspace,

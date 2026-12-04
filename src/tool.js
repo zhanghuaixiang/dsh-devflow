@@ -366,7 +366,7 @@ export function createCommitTool({ getRoot, config = {}, askUser, gitRunner } = 
       '整理并提交当前变更：自动总结改动，按 feature#编号 / change#编号 / bugfix#编号 生成提交信息。'
       + '提交前会请求用户确认（【是】/【否】），选择【是】才执行 git 提交；'
       + '随后 fetch + pull --rebase（可选 push），冲突时保留现场并列出文件。'
-      + '仅在用户显式发送斜杠指令 /devflow_commit 或 /devflow-commit 发起提交后调用（包括该流程中的确认重试）；'
+      + '仅在用户显式发送斜杠指令 /devflow_commit 或 /devflow-commit 发起提交并获得一次性授权后调用；'
       + '普通聊天提及“提交”，或明确用自然语言要求提交但没有该指令，都不得调用，也不要自动预演或弹出确认；引用、讨论该指令不等于主动发起提交。',
     parameters: {
       type: 'object',
