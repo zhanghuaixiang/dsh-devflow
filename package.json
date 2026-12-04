@@ -9,6 +9,7 @@
     "./tool": "./src/tool.js",
     "./locale/*.json": "./locale/*.json",
     "./commit": "./commit-plugin.js",
+    "./delegation": "./src/team-delegation.js",
     "./commit/locale/*.json": "./locale/commit/*.json",
     "./preset/liangshen": "./src/preset.js",
     "./preset/devflow-analyst": "./src/preset.js",
@@ -29,14 +30,18 @@
     "docs"
   ],
   "scripts": {
-    "test": "node --test test/analyze.test.js test/vue2.test.js test/git.test.js test/report.test.js test/commit.test.js test/commit-tool.test.js test/commit-command.test.js test/presets.test.js test/team.test.js test/board-entry.test.js",
+    "test": "node --test test/analyze.test.js test/vue2.test.js test/git.test.js test/report.test.js test/commit.test.js test/commit-tool.test.js test/commit-command.test.js test/presets.test.js test/team.test.js test/board-entry.test.js test/team-session.test.js",
     "cli": "node src/cli.js"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-agent-preset": "*"
+    "@deepseek-ai/dsh-agent-preset": "*",
+    "@deepseek-ai/dsh-tool-subagent": "*"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-agent-preset": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tool-subagent": {
       "optional": true
     }
   },

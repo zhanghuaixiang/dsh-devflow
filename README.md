@@ -181,12 +181,14 @@ devflow_team({ commandToken, requirement: '<需求原文>', pipeline: 'P2', titl
 
 1. 在看板建一张**根卡**（标题取需求第一行，可用 `title` 覆盖）；
 2. 建**该档位的子卡**，`parentId` 指向根卡，每张卡的 `mode` 就是该阶段要用的 agent preset；
-3. **启动根卡**——看板对「还有未完成子卡」的卡强制用 `liangshen` 预设执行，所以主控不需要人挑；
-4. 根卡会话里主控读子卡、按顺序用 `subagent` 派发，每阶段结束用 `record-external-outcome` 回填结论。
+3. **当前会话接管根卡**，卡片只作记录，不调用看板 `run`，不启动新的根任务主控会话；
+4. 当前会话加载 `devflow-team-dispatch`，读子卡并用 `devflow_subagent` 按角色派发，每阶段结束用 `record-external-outcome` 回填子卡，收尾时也回填根卡。
 
-于是看板上能看到根卡在跑、各张子卡各自的状态与结论，而不是只有一个黑盒会话。
+需求讨论、Agent 进度与结果留在当前会话，子 Agent 仍使用独立角色上下文。看板保留根卡与阶段子卡的状态和结论。当前会话协作期间，根卡及子卡的运行请求会被拦截，避免另开主控或重复执行阶段。
 
-`start: false` 只建卡不启动，方便你先改 prompt 再手动运行根卡。
+`start: false` 只建卡、不派发，方便你先改 prompt 再手动运行根卡。看板手动运行仍会启动独立的 `liangshen` 主控会话，使用原来的 `subagent` 流程。
+
+`devflow_subagent` 复用宿主原生派发与子会话展示，仅对已通过 `/devflow-team` 授权并接管任务的当前 Agent 开放，必须指定本档位的 `agent_preset`。它不覆盖标准预设的工具配置。不要用继承当前预设的普通 `subagent` 或 `subagent_fork` 代替角色派发。
 
 ### 省 token 的约束
 
@@ -219,10 +221,13 @@ devflow_team({ commandToken, pipeline, requirement?, rootTaskId?, title?, notes?
 - `pipeline` **必填**，取值 `P0` / `P1` / `P2` / `P3` / `P4`（大小写不敏感）。漏传直接返回 `reason: 'missing-pipeline'`，不会替你默认成四段；传错值返回 `unknown-pipeline` 并列出可用值，不会静默降级。
 - `notes` 可选，写进每张子卡 prompt 的上游结论；
 - `title` 覆盖根卡标题；子卡标题为「角色 · 标题」（截 80 字）；
-- `start` 默认 `true`；传 `false` 只建卡不启动，适合先改子卡 prompt 再手动跑根卡；
+- `start` 默认 `true`，表示建卡后在当前会话协作，**不是启动看板根卡会话**；传 `false` 仅建卡，留待看板手动运行；
 - 返回 `ok / reason / message / pipeline / rootTaskId / tasks / warnings`：子卡建到一半失败时 `ok:false` 且 `tasks` 只含已建成的，不会留下"看起来成功"的半套卡；
 - `P0` 返回 `reason: 'direct'`、`tasks: []`、`started: false`——主控应在本会话直接做完，不派发 subagent；
-- 看板未启用时返回 `reason: 'board-unavailable'`，不抛错；缺本条档位用到的预设时会 `warnings` 提示，缺 `liangshen` 时返回 `orchestrator-preset-missing` 且**不启动**，避免起一个跑不起来的主控卡。
+- 默认协作返回 `reason: 'current-session'`、`executionMode: 'current-session'`、`started: false` 和 `dispatchPrompt`；`started` 仅表示是否启动了看板主控会话，不代表当前会话没有工作；
+- 看板未启用或不支持防重复启动接口时返回 `reason: 'board-unavailable'`；缺少或损坏的阶段预设会阻止建卡。当前会话入口不依赖 `liangshen`，仅建卡留待看板运行时仍校验该主控预设；
+- 同一会话有未结束的协作时返回 `session-busy`，不能重复建队。回填根卡的最终结果后释放协作；根卡成功需要所有阶段通过或明确跳过。取消或无法继续时停止子 Agent、记录失败原因并收尾，不能只修改列状态；
+- 宿主重载后保留卡片上的会话执行标记，防止意外重复运行；本版本不自动恢复中断的子 Agent。无法继续原会话时，先在看板记录根卡失败结果，再决定是否手动重跑。
 
 **续建和升档**：根卡与子卡均未执行时，发送 `/devflow-team P4 --root <原根卡 ID>`，在同一根卡下补齐阶段。同档续建则传原档位。已经执行的根卡不能原地升档。
 
@@ -232,7 +237,7 @@ devflow_team({ commandToken, pipeline, requirement?, rootTaskId?, title?, notes?
 - 测试角色需要跑测试命令，所以挂了终端，客观上具备改文件能力——这是设计取舍，不是漏洞。
 - 子 agent 是**独立会话**，不继承主控历史；所以下派时必须把上下文写全。
 - 委派深度默认 1：主控 → 角色一跳。四个角色预设都不挂 `tool-subagent`，不会继续往下分派。
-- 一次执行只为**一张卡**开一个会话，不会为每张子卡各开一个；子卡的可见性来自子卡本身 + 结论回填，不是会话数。
+- 会话入口不会新开根任务主控会话；看板手动入口只启动根卡主控，不会逐张启动子卡。角色工作通过子 Agent 独立会话执行，阶段记录来自结论回填。
 - 子卡建在根卡下正好是深度 1；看板默认 `maxSubtaskDepth` 为 1，再往下嵌套会被拒绝。
 - 看板只有在你自己的会话里才有 `/permission` 之类的前置条件时才会用上「确认权限」；`devflow_team` 建的根卡沿用看板新卡默认权限，不会平白触发未确认拦截。
 - 预设变更**只对新建会话生效**，已开的会话保持原组合。

@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { PLUGIN_VERSION } from './version.js'
+import {
+  bindSessionTeam,
+  currentSessionTeam,
+  isSessionTeamActive,
+  sessionTeamIntegration,
+  SESSION_DELEGATION_TOOL,
+} from './team-session.js'
 
 /**
  * The four DevFlow roles, in dependency order.
@@ -165,6 +172,8 @@ const TEAM_SCHEMA = {
     rootTitle: { type: 'string' },
     pipeline: { type: 'string' },
     started: { type: 'boolean' },
+    executionMode: { type: 'string' },
+    dispatchPrompt: { type: 'string' },
     tasks: {
       type: 'array',
       items: {
@@ -187,7 +196,7 @@ const TEAM_SCHEMA = {
   },
   required: [
     'version', 'ok', 'reason', 'message', 'rootTaskId', 'rootTitle', 'pipeline',
-    'started', 'tasks', 'warnings', 'sessionDefaultPermission', 'maxSubtaskDepth',
+    'started', 'executionMode', 'dispatchPrompt', 'tasks', 'warnings', 'sessionDefaultPermission', 'maxSubtaskDepth',
   ],
 }
 
@@ -264,7 +273,7 @@ function subtaskPrompt(role, index, { notes = '', pipeline = DEFAULT_PIPELINE } 
  * `P0` is special-cased: it builds no cards, so the root prompt must say "do it
  * yourself" rather than describe a dispatch that has nothing to dispatch.
  */
-function rootPrompt(requirement, subtitle, { pipeline = DEFAULT_PIPELINE, roles, notes = '' } = {}) {
+function rootPrompt(requirement, subtitle, { pipeline = DEFAULT_PIPELINE, roles, notes = '', delegationTool = 'subagent' } = {}) {
   const chosen = resolvePipeline(pipeline)
   const name = chosen.name ?? DEFAULT_PIPELINE
   const pipelineLabel = chosen.pipeline?.label ?? TEAM_PIPELINES[DEFAULT_PIPELINE].label
@@ -306,9 +315,9 @@ function rootPrompt(requirement, subtitle, { pipeline = DEFAULT_PIPELINE, roles,
   // 档位差异点 only — the generic dispatch/back-fill/rework/settle rules moved
   // to the persona, so what remains is how *this* pipeline differs from it.
   const steps = [
-    `用 task_board_get 读取这 ${roles.length} 张子卡，拿到每张卡的 mode 与 prompt；派发时 agent_preset 取子卡的 mode，需求原文与上游结论由你在 dispatch prompt 里带入（子卡上没有需求原文）。`,
+    `用 task_board_get 读取这 ${roles.length} 张子卡，拿到每张卡的 mode 与 prompt；用 ${delegationTool} 派发，agent_preset 取子卡的 mode，需求原文与上游结论由你在 dispatch prompt 里带入（子卡上没有需求原文）。`,
     parallelPair
-      ? '档位差异点：代码审核与代码测试互不依赖，拿到开发结论后**同时派发**这两个子 agent（并行两个 subagent 调用）。并行只约束派发：两个完成通知先后到达时，先到的先回填并播报，不等另一段。'
+      ? `档位差异点：代码审核与代码测试互不依赖，拿到开发结论后**同时派发**这两个子 agent（并行两个 ${delegationTool} 调用）。并行只约束派发：两个完成通知先后到达时，先到的先回填并播报，不等另一段。`
       : '',
     hasDeveloper && hasVerifier
       ? (mergedReview
@@ -354,7 +363,9 @@ function renderTeam(value) {
 
   // P0 builds no stage cards, so the usual "已建卡并启动" wording would be a lie.
   const headline = value.tasks?.length
-    ? (value.started
+    ? (value.executionMode === 'current-session'
+      ? `DevFlow v${value.version}：已建卡，在当前会话协作「${value.rootTitle}」`
+      : value.started
       ? `DevFlow v${value.version}：已建卡并启动「${value.rootTitle}」`
       : `DevFlow v${value.version}：已建卡未启动「${value.rootTitle}」`)
     : `DevFlow v${value.version}：已登记「${value.rootTitle}」（P0 直做，未建子卡）`
@@ -367,7 +378,9 @@ function renderTeam(value) {
   if (!value.tasks?.length) {
     lines.push(value.message || 'P0 直做：请在本会话直接完成这条需求，不要派发 subagent。')
   } else {
-    lines.push(value.started
+    lines.push(value.executionMode === 'current-session'
+      ? value.dispatchPrompt
+      : value.started
       ? `根卡已在运行，看板上会看到 ${value.tasks.length} 张子卡；本会话不需要再派发。`
       : `根卡已建好但未启动：${value.message || '可在看板上手动运行根卡。'}`)
   }
@@ -393,6 +406,8 @@ function failed(reason, message) {
     rootTitle: '',
     pipeline: '',
     started: false,
+    executionMode: '',
+    dispatchPrompt: '',
     tasks: [],
     warnings: [],
     sessionDefaultPermission: '',
@@ -401,27 +416,14 @@ function failed(reason, message) {
 }
 
 /**
- * Build the single-entry tool that turns one requirement into a visible card
- * tree and starts it.
- *
- * Why a card tree instead of a plain `subagent` call: a board run opens ONE
- * session for the card and never one per subtask, so the only way each stage is
- * visible on the board is a real subtask card that the run writes back into.
- * Creating the four cards up front is also what makes the board force the
- * `liangshen` orchestrator preset on the root (`hasOutstandingDescendants`), so
- * the caller does not have to pick a preset at all.
- *
- * Everything goes through the board's public `apply` door: `create` for the
- * cards (a raw create action may carry `tags`, `permission` and
- * `applyCardDefaults`, which the extension `createTask` face drops) and `run`
- * for the start. `apply` answers with the wire snapshot, so the created ids and
- * the deployment limits are read back without a second call.
+ * Create board records, then let the invoking session coordinate the work.
+ * A prepared card may still be run manually through the board.
  */
-export function createTeamEntryTool({ getBoard, getPresets } = {}) {
+export function createTeamEntryTool({ getBoard, getPresets, getDelegation } = {}) {
   return {
     name: 'devflow_team',
     description:
-      '发布一条新需求到多 agent 协作流程：按流水线在看板建根卡与对应数量的角色子卡并启动，由 liangshen 主控用 subagent 按序派发。'
+      '发布一条新需求到多 agent 协作流程：按流水线在看板建根卡与角色子卡作记录，不启动新的主控会话；由当前会话用 devflow_subagent 派发。'
       + 'pipeline 决定建几张卡：P0 直做（0 张，自己在会话里做完）/ P1 只分析（1 张）/ P2 改+验（2 张）/ P3 标准（3 张）/ P4 全量（4 张）。'
       + '先判断需求属于哪一档再调用，不要一律用 P4。'
       + '只在用户显式发起（发送 /devflow-team 指令）时调用；'
@@ -460,7 +462,7 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
         },
         start: {
           type: 'boolean',
-          description: '建卡后是否立即启动根卡，默认 true。P0 不建子卡，忽略此项。',
+          description: '默认 true，建卡后在当前会话协作，不调用看板 run。false 仅建卡，留待看板手动运行。P0 忽略此项。',
         },
       },
       required: ['pipeline'],
@@ -500,10 +502,26 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
         return failed('board-unavailable', '任务看板未启用，无法建卡。请先在设置里打开任务看板。')
       }
 
-      const presetFailure = teamPresetFailure(getPresets, roles)
+      const presetFailure = teamPresetFailure(getPresets, roles, { requireOrchestrator: args.start === false })
       if (presetFailure) return { ...failed(presetFailure.reason, presetFailure.message), pipeline }
 
       const initiator = sessionIdOf(exec)
+      if (roles.length && args.start !== false && !initiator) {
+        return failed('session-unavailable', '无法识别当前会话，不能在当前会话发起协作。')
+      }
+      if (roles.length && args.start !== false && getDelegation) {
+        try {
+          if (!getDelegation(exec)) return failed('delegation-unavailable', '当前会话派发入口不可用，请启用 DevFlow 会话协作入口并重载插件。')
+        } catch {
+          return failed('delegation-unavailable', '无法确认当前会话派发能力，请重载插件后重试。')
+        }
+      }
+      try {
+        const active = currentSessionTeam(exec?.agent)
+        if (active) return failed('session-busy', `当前会话正在执行根卡 ${active.rootTaskId}，请先回填并结束原协作。`)
+      } catch (error) {
+        return failed('board-refused', `无法核对当前协作：${error?.message ?? error}`)
+      }
       const apply = action => board.apply(randomUUID(), action, initiator)
 
       let snapshot
@@ -522,7 +540,7 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
           return failed('invalid-root', '指定的卡不是可续建的 DevFlow 根卡。')
         }
         const children = (snapshot.tasks ?? []).filter(task => task.parentId === targetId)
-        if (root.executions?.length || root.status === 'running' || children.some(task => task.executions?.length)) {
+        if (isSessionTeamActive(root) || root.executions?.length || root.status === 'running' || children.some(task => task.executions?.length)) {
           return failed('root-already-executed', '根卡或子卡已启动，不能原地升档或续建。')
         }
         if (Number(pipeline[1]) < Number(teamPipelineOf(root)[1])) {
@@ -603,6 +621,8 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
         rootTaskId,
         rootTitle: title,
         started: false,
+        executionMode: '',
+        dispatchPrompt: '',
         tasks,
         warnings: [],
         sessionDefaultPermission: permissionOf(snapshot),
@@ -621,24 +641,50 @@ export function createTeamEntryTool({ getBoard, getPresets } = {}) {
       }
 
       if (args.start === false) {
-        return { ...base, reason: 'not-started', message: '按请求未启动，可在看板上手动运行根卡。' }
+        return { ...base, executionMode: 'board', reason: 'not-started', message: '按请求仅建卡，可在看板上手动运行根卡。' }
       }
 
       try {
-        apply({ kind: 'run', taskId: rootTaskId })
+        snapshot = apply({
+          kind: 'update',
+          taskId: rootTaskId,
+          patch: {
+            status: 'running',
+            integrations: {
+              ...findTask(snapshot, rootTaskId)?.integrations,
+              ...sessionTeamIntegration(initiator),
+            },
+          },
+        })
+        if (!isSessionTeamActive(findTask(snapshot, rootTaskId))) {
+          throw new Error('看板未保留当前会话的执行标记')
+        }
+        bindSessionTeam(exec.agent, board, rootTaskId, roles.map(role => role.preset))
       } catch (error) {
-        // The tree exists but nothing will run it — a root left `todo` here
-        // reads as fresh work. Failed is the honest column, and the caller can
-        // retry the run from the board.
         markRootFailed(board, rootTaskId, initiator)
         return {
           ...base,
           ok: false,
-          reason: 'run-refused',
-          message: `建卡成功但启动失败：${error?.message ?? error}。子卡已建好，可在看板上手动运行根卡（已有子卡不会被重复建）。`,
+          reason: 'session-claim-refused',
+          message: `建卡成功但当前会话接管失败：${error?.message ?? error}。不得派发，请检查看板后重试。`,
         }
       }
-      return { ...base, started: true, reason: 'started', message: '' }
+      const dispatchPrompt = [
+        '由你在当前会话担任主控，不要调用看板 run，不要另开根任务主控会话。',
+        '先加载 devflow-team-dispatch skill，再读取子卡的 mode 与 prompt，按当前档位派发。',
+        `当前会话派发工具是 ${SESSION_DELEGATION_TOOL}，agent_preset 取子卡 mode；不要使用继承当前预设的普通 subagent 或 subagent_fork 代替。`,
+        rootPrompt(requirement, subtaskList(tasks), { pipeline, roles, notes, delegationTool: SESSION_DELEGATION_TOOL }),
+        `根卡 ID：${rootTaskId}。每阶段派发前用 task_board_manage(move-running) 标记该子卡，结束后 record-external-outcome 回填。`,
+        `完成所有阶段（含明确跳过项）后，用 task_board_manage(record-external-outcome) 回填根卡 ${rootTaskId} 的最终结果与汇总，initiatedBy 填当前会话 ${initiator}；这会释放看板防重复执行拦截。`,
+        '任何测试失败或审核需修改均不能记根卡成功；最多返工一次。取消或无法继续时，停止子 agent 后将根卡记录为 failed 并写明原因，不留运行中的卡。',
+      ].join('\n')
+      return {
+        ...base,
+        reason: 'current-session',
+        executionMode: 'current-session',
+        dispatchPrompt,
+        message: '记录卡已建好，由当前会话派发角色；未启动新的根任务主控会话。',
+      }
     },
   }
 }
@@ -665,13 +711,13 @@ async function resolveBoard(getBoard) {
   return board && typeof board.apply === 'function' ? board : undefined
 }
 
-export function teamPresetFailure(getPresets, roles) {
+export function teamPresetFailure(getPresets, roles, { requireOrchestrator = true } = {}) {
   if (roles.length === 0) return undefined
   try {
     const registry = getPresets?.()
     if (typeof registry?.resolve !== 'function') return undefined
     const missing = []
-    for (const id of ['liangshen', ...roles.map(role => role.preset)]) {
+    for (const id of [...(requireOrchestrator ? ['liangshen'] : []), ...roles.map(role => role.preset)]) {
       const record = registry.resolve(id)
       if (!record || record.broken) missing.push({ id, label: record?.broken ? `${id}（${record.broken}）` : id })
     }

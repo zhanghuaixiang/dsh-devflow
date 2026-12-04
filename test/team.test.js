@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { test, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
@@ -63,7 +63,10 @@ function missingRegistry() {
   return { resolve: id => (id === 'liangshen' ? undefined : { id }) }
 }
 
-const exec = { agent: { session: { id: 'session-1' } } }
+let exec
+beforeEach(() => {
+  exec = { agent: { session: { id: 'session-1' } } }
+})
 
 /** Every devflow_team call must name a pipeline; this keeps the tests terse. */
 function args(extra) {
@@ -91,7 +94,7 @@ function assertLossless(value) {
 
 test('每个返回分支都是无损 JSON，不会带 undefined', async () => {
   const cases = [
-    ['成功启动', () => toolFor(fakeBoard()).execute(args({ requirement: '加导出' }), exec)],
+    ['当前会话协作', () => toolFor(fakeBoard()).execute(args({ requirement: '加导出' }), { agent: { session: { id: 'session-1' } } })],
     ['只建卡', () => toolFor(fakeBoard()).execute(args({ requirement: '加导出', start: false }), exec)],
     ['P0 直做', () => toolFor(fakeBoard()).execute({ requirement: '修个错别字', pipeline: 'P0' }, exec)],
     ['空需求', () => toolFor(fakeBoard()).execute({ requirement: '   ', pipeline: 'P4' }, exec)],
@@ -146,12 +149,14 @@ test('流水线名大小写与兜底解析', () => {
   assert.deepEqual(rolesForPipeline('P9'), [])
 })
 
-test('一条需求建出根卡与四张子卡并启动根卡', async () => {
+test('一条需求建出根卡与四张子卡，由当前会话接管而不启动根卡会话', async () => {
   const board = fakeBoard()
   const result = await toolFor(board).execute(args({ requirement: '把登录改成短信验证码登录' }), exec)
 
   assert.equal(result.ok, true)
-  assert.equal(result.started, true)
+  assert.equal(result.started, false)
+  assert.equal(result.executionMode, 'current-session')
+  assert.equal(result.reason, 'current-session')
   assert.equal(result.tasks.length, 4)
   assert.equal(result.pipeline, 'P4')
 
@@ -178,11 +183,11 @@ test('一条需求建出根卡与四张子卡并启动根卡', async () => {
   }
 
   const runs = board.calls.filter(call => call.action.kind === 'run')
-  assert.equal(runs.length, 1)
-  assert.equal(runs[0].action.taskId, root.id)
-  // the run must come after every card exists, otherwise the board does not
-  // force the liangshen preset and there is nothing to dispatch
-  assert.ok(board.calls.indexOf(runs[0]) > board.calls.indexOf(creates.at(-1)))
+  assert.equal(runs.length, 0)
+  assert.equal(board.tasks[0].status, 'running')
+  assert.equal(board.tasks[0].executions.length, 0)
+  assert.match(result.dispatchPrompt, /devflow_subagent/)
+  assert.match(result.dispatchPrompt, /回填根卡/)
 })
 
 test('低档流水线只建对应数量的子卡，不多花会话', async () => {
@@ -193,7 +198,7 @@ test('低档流水线只建对应数量的子卡，不多花会话', async () =>
   }
   for (const [pipeline, labels] of Object.entries(expectations)) {
     const board = fakeBoard()
-    const result = await toolFor(board).execute({ requirement: '改结算', pipeline }, exec)
+    const result = await toolFor(board).execute({ requirement: '改结算', pipeline, start: false }, exec)
     assert.equal(result.ok, true, pipeline)
     assert.equal(result.pipeline, pipeline)
     assert.deepEqual(result.tasks.map(task => task.label), labels, pipeline)
@@ -298,15 +303,14 @@ test('根卡 prompt 在建完子卡后被补上子卡清单', async () => {
   const result = await toolFor(board).execute(args({ requirement: '加导出' }), exec)
 
   const updates = board.calls.filter(call => call.action.kind === 'update')
-  assert.equal(updates.length, 1)
+  assert.equal(updates.length, 2)
   const patch = updates[0].action.patch.prompt
   for (const task of result.tasks) {
     assert.ok(patch.includes(task.taskId), `根卡 prompt 应含子卡 ${task.label} 的 id`)
     assert.ok(patch.includes(task.preset))
   }
-  // 补 prompt 不能发生在启动之后，否则本次执行用的是旧 prompt
-  const runIndex = board.calls.findIndex(call => call.action.kind === 'run')
-  assert.ok(board.calls.indexOf(updates[0]) < runIndex)
+  assert.equal(board.calls.some(call => call.action.kind === 'run'), false)
+  assert.ok(updates[1].action.patch.integrations['devflow-session'].active)
 })
 
 test('根卡 prompt 声明的阶段数与实际建卡数一致', async () => {
@@ -314,7 +318,7 @@ test('根卡 prompt 声明的阶段数与实际建卡数一致', async () => {
   await toolFor(board).execute({ requirement: '加导出', pipeline: 'P2' }, exec)
   // P2 没有 update 前的根卡 prompt；补丁里应写「共 2 个阶段」
   const updates = board.calls.filter(call => call.action.kind === 'update')
-  assert.equal(updates.length, 1)
+  assert.equal(updates.length, 2)
   const prompt = updates[0].action.patch.prompt
   assert.match(prompt, /共 2 个阶段/)
   assert.match(prompt, /P2/)
@@ -326,7 +330,7 @@ test('根卡 prompt 声明的阶段数与实际建卡数一致', async () => {
 test('tester 子卡 prompt 按档位携带轻量审核段（P2/P3 有，P4 无）', async () => {
   // P2：没有独立 reviewer，tester 子卡带轻量审核条款（预算 ≤3 步、1 条 [阻断] 即停）
   const p2 = fakeBoard()
-  await toolFor(p2).execute({ requirement: '加导出', pipeline: 'P2' }, exec)
+  await toolFor(p2).execute({ requirement: '加导出', pipeline: 'P2', start: false }, exec)
   const p2Tester = p2.calls.filter(call => call.action.kind === 'create')
     .map(call => call.action.input)
     .find(input => input.mode === 'devflow-tester')
@@ -336,7 +340,7 @@ test('tester 子卡 prompt 按档位携带轻量审核段（P2/P3 有，P4 无�
 
   // P3 同样没有 reviewer，也要带
   const p3 = fakeBoard()
-  await toolFor(p3).execute({ requirement: '加导出', pipeline: 'P3' }, exec)
+  await toolFor(p3).execute({ requirement: '加导出', pipeline: 'P3', start: false }, exec)
   const p3Tester = p3.calls.filter(call => call.action.kind === 'create')
     .map(call => call.action.input)
     .find(input => input.mode === 'devflow-tester')
@@ -344,7 +348,7 @@ test('tester 子卡 prompt 按档位携带轻量审核段（P2/P3 有，P4 无�
 
   // P4 有独立 reviewer：同一份 diff 读两遍只花两份钱，tester 子卡不带审核段
   const p4 = fakeBoard()
-  await toolFor(p4).execute(args({ requirement: '加导出' }), exec)
+  await toolFor(p4).execute(args({ requirement: '加导出', start: false }), exec)
   const p4Tester = p4.calls.filter(call => call.action.kind === 'create')
     .map(call => call.action.input)
     .find(input => input.mode === 'devflow-tester')
@@ -426,7 +430,7 @@ test('每次 apply 用新的 requestId，且 initiator 取会话 id', async () =
 
 test('没有会话时 initiator 为 undefined，不伪造 id', async () => {
   const board = fakeBoard()
-  await toolFor(board).execute(args({ requirement: '加一个导出按钮' }), {})
+  await toolFor(board).execute(args({ requirement: '加一个导出按钮', start: false }), {})
   assert.ok(board.calls.every(call => call.initiator === undefined))
 })
 
@@ -523,7 +527,8 @@ test('devflow_team 失败消息引导幂等续建，且不会把已建卡重复�
 
   board.failCreateFor = undefined
   const second = await tool.execute({ rootTaskId: first.rootTaskId, pipeline: 'P2' }, exec)
-  assert.equal(second.started, true)
+  assert.equal(second.started, false)
+  assert.equal(second.executionMode, 'current-session')
   assert.equal(second.rootTaskId, first.rootTaskId)
   const secondTasks = second.tasks
   assert.equal(secondTasks.length, 2)
@@ -551,7 +556,7 @@ test('未执行的 P2 原地升 P4，复用开发及测试卡并更新测试契�
   assert.doesNotMatch(tester.prompt, /轻量审核/)
   assert.match(tester.prompt, /已有结论/)
   assert.equal(board.tasks.filter(task => !task.parentId).length, 1)
-  assert.equal(board.calls.filter(call => call.action.kind === 'run').length, 1)
+  assert.equal(board.calls.filter(call => call.action.kind === 'run').length, 0)
 })
 
 test('已经执行过的根卡不能原地升档，也不另建卡', async () => {
@@ -566,17 +571,17 @@ test('已经执行过的根卡不能原地升档，也不另建卡', async () =>
   assert.equal(board.tasks.length, 3)
 })
 
-test('启动被拒时根卡也标 failed（批次 4）', async () => {
+test('当前会话接管被拒时根卡标 failed', async () => {
   const board = fakeBoard()
   // run 被看板拒绝
   const originalApply = board.apply
   board.apply = (requestId, action, initiator) => {
-    if (action.kind === 'run') throw new Error('permission gate refused the run')
+    if (action.kind === 'update' && action.patch.integrations) throw new Error('claim refused')
     return originalApply(requestId, action, initiator)
   }
   const result = await toolFor(board).execute(args({ requirement: '加导出' }), exec)
   assert.equal(result.ok, false)
-  assert.equal(result.reason, 'run-refused')
+  assert.equal(result.reason, 'session-claim-refused')
   const root = board.tasks.find(item => item.parentId === undefined)
   assert.equal(root.status, 'failed', '启动失败的根卡必须落到 failed')
 })
@@ -598,7 +603,7 @@ test('中断止损与回填核对规则住在 liangshen persona，不重复进 r
 
 test('缺少 liangshen 预设时不启动，避免起一个没主控的卡', async () => {
   const board = fakeBoard()
-  const result = await toolFor(board, missingRegistry()).execute(args({ requirement: '加导出' }), exec)
+  const result = await toolFor(board, missingRegistry()).execute(args({ requirement: '加导出', start: false }), exec)
   assert.equal(result.ok, false)
   assert.equal(result.started, false)
   assert.equal(result.reason, 'orchestrator-preset-missing')
@@ -618,7 +623,7 @@ test('损坏的主控或角色预设都阻止启动并保留报错原因', async
   for (const id of ['liangshen', 'devflow-tester']) {
     const board = fakeBoard()
     const registry = { resolve: key => key === id ? { broken: 'invalid config' } : { id: key } }
-    const result = await toolFor(board, registry).execute({ requirement: '加导出', pipeline: 'P2' }, exec)
+    const result = await toolFor(board, registry).execute({ requirement: '加导出', pipeline: 'P2', start: false }, exec)
     assert.equal(result.ok, false)
     assert.equal(result.started, false)
     assert.match(result.message, new RegExp(`${id}.*invalid config`))
@@ -637,7 +642,7 @@ test('render 输出根卡与四张子卡，失败时给出原因', async () => {
   const tool = toolFor(fakeBoard())
   const ok = await tool.execute(args({ requirement: '加导出' }), exec)
   const text = tool.output.render({}, ok).map(part => part.text).join('\n')
-  assert.match(text, /已建卡并启动/)
+  assert.match(text, /在当前会话协作/)
   assert.match(text, /P4/)
   for (const role of TEAM_ROLES) assert.ok(text.includes(role.label))
 

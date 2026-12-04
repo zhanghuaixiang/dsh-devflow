@@ -479,15 +479,18 @@ test('续建必须从斜杠命令指定原根卡和档位', () => {
   assert.ok(parseTeamInvocation('--root root-123').error)
 })
 
-test('主插件不挂载看板自动展开入口', () => {
+test('主插件只挂载会话防重复执行拦截，不挂载看板自动展开入口', () => {
   const { context } = registrationContext()
   let registered = 0
   context.inject = (services, callback) => {
     if (!services.includes('taskBoard')) return
-    callback({ taskBoard: { apply() {}, registerExtension() { registered++ } } })
+    callback({ taskBoard: { apply() {}, registerExtension(extension) {
+      assert.equal(extension.id, 'devflow-session')
+      registered++
+    } } })
   }
   applyMain(context)
-  assert.equal(registered, 0)
+  assert.equal(registered, 1)
 })
 
 test('提交授权绑定类型和编号，不能把模型的确认参数传给执行器', async () => {

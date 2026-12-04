@@ -4,6 +4,7 @@ import { createTeamEntryTool } from './src/team.js'
 import { createCommandAuth } from './src/command-auth.js'
 import { resolveConfig } from './src/config.js'
 import { registerUnknownToolGuard } from './src/unknown-tool-guard.js'
+import { createSessionExecutionGuard, sessionOutcomeGuard } from './src/team-session.js'
 
 export const name = 'devflow'
 export const inject = ['tools']
@@ -31,7 +32,7 @@ const PROMPT_TEXT = [
   '多 agent 协作（devflow_team 建卡）只在用户显式发送 /devflow-team 指令时触发；不要因为用户给了需求就自动建卡。',
   '用户直接给需求而没发 /devflow-team 时，你在本会话直接完成；单文件小改更是如此。发现改动量很大需要协作时，可以问一句「要不要用 /devflow-team 走多 agent 协作」，由用户决定。',
   '用户发送 /devflow-team 时：先按 devflow-team skill 判档（指令可带 P0-P4 显式指定，省略时默认 P2 改+验），再调 devflow_team；P0 直做不建子卡。',
-  'devflow_team 返回 started: true 后，本会话不要自己再派发子卡里的角色——根卡会话里会派发；只在用户追问时用 task_board_get 查看进度。',
+  'devflow_team 返回 executionMode: current-session 后，由你在当前会话担任主控：加载 devflow-team-dispatch skill，按 dispatchPrompt 用 devflow_subagent 派发，不调用看板 run，不另开根任务主控会话。阶段结果回填子卡，收尾时也要 record-external-outcome 回填根卡。返回 not-started 时仅建卡，不派发。',
   'devflow_team 返回 P0 直做（reason: direct）时，不建子卡也不要派发 subagent，直接在本会话完成需求。',
   'devflow_team 返回 ok: false 时，把 message 如实转述给用户；不得绕过授权手工分派。',
   '工具调用纪律：tools 清单里的 name 字段是唯一的工具名，逐字照抄，不要从目录文案或说明里拼词（没有名为 skillskill 或 skilltool 的工具）；加载 skill 用 skill 工具，name 参数传 skill 的名字（如 devflow-team）。',
@@ -40,8 +41,7 @@ const PROMPT_TEXT = [
 // Deliberately a skill, not a static global prompt section: the section above IS
 // registered globally but its text resolves per assembly and returns '' inside
 // the four role presets (see the registration site). What must stay a skill is
-// the delegation handbook itself — only the `liangshen` orchestrator mounts the
-// delegation tool, and its per-stage handoff contracts are long enough that
+// delegation handbook itself — its per-stage handoff contracts are long enough that
 // loading them on demand beats paying them in every cold start.
 const TEAM_SKILL_CONTENT = `# DevFlow 团队编排手册
 
@@ -104,11 +104,11 @@ const TEAM_SKILL_CONTENT = `# DevFlow 团队编排手册
 1. 在看板建一张根卡（标题取需求第一行，可用 \`title\` 覆盖）；
 2. 按档位建对应数量的子卡（P1 = 1 张、P2 = 2 张、P3 = 3 张、P4 = 4 张），\`parentId\` 指向根卡，
    每张卡的 \`mode\` 就是该阶段的 agent preset；
-3. 启动根卡——看板会强制用 \`liangshen\` 预设跑根卡，并把子卡列表写进本次执行的提示；
-4. 根卡会话里由你（主控）读子卡、用 \`subagent\` 逐个派发。
+3. 根卡标记为当前会话执行，不调用看板 run，不启动新的根任务主控会话；
+4. 当前会话由你担任主控，加载 devflow-team-dispatch，读子卡并用 \`devflow_subagent\` 派发，按 dispatchPrompt 回填子卡和根卡。
 
 \`pipeline\` 是必填的：漏传会直接报 \`missing-pipeline\`，不会替你默认成四段。
-不发指令就在本会话直接做，不得用手工派发绕过。看板可以继续运行已经建好的根卡，但标签不会自动建队。
+不发指令就在本会话直接做，不得用手工派发绕过。start:false 仅建卡，之后从看板手动运行仍由独立 liangshen 主控会话执行。当前会话协作期间，看板不能重复启动根卡或子卡；标签不会自动建队。
 未执行的根卡需要续建或升档时，由用户发送 \`/devflow-team P4 --root <根卡 ID>\`（同档续建则传原档位）。
 
 单文件小修不要建卡，你自己直接做。
@@ -117,7 +117,7 @@ const TEAM_SKILL_CONTENT = `# DevFlow 团队编排手册
 
 | preset id | 角色 | 能做什么 | 不能做什么 |
 |---|---|---|---|
-| \`liangshen\` | 主控（你自己，看板强制使用的预设 id） | 读写、执行命令、分派、impact_analyze、devflow_team、devflow_commit | —— |
+| 当前会话 / \`liangshen\` | 会话入口由当前 Agent 主控；看板入口使用 liangshen | 读写、执行命令、分派、impact_analyze、devflow_team、devflow_commit | —— |
 | \`devflow-analyst\` | 需求分析 | 读文件、搜索（不向用户提问：待决策项写进交接块，由主控汇总后统一问） | 写文件、执行命令 |
 | \`devflow-developer\` | 代码开发 | 读写、执行命令、跑构建 | 分派子 agent、提交 git |
 | \`devflow-reviewer\` | 代码审核（仅 P4） | 读文件、搜索 | 写文件、执行命令 |
@@ -128,7 +128,7 @@ const TEAM_SKILL_CONTENT = `# DevFlow 团队编排手册
 
 ## 之后：派发与回填见 devflow-team-dispatch skill
 
-判档完成后调用 \`devflow_team\`，它建卡并启动根卡。根卡会话里的派发顺序、结论传递、
+判档完成后调用 \`devflow_team\`，它建卡并返回当前会话派发计划。当前会话或看板根卡会话里的派发顺序、结论传递、
 record-external-outcome 回填、返工模板与收尾口径见 \`devflow-team-dispatch\` skill（需要时加载）；
 各角色期望的产出格式写在角色自己的 persona 里，派发时不要抹掉子卡上的预算。
 
@@ -139,7 +139,11 @@ record-external-outcome 回填、返工模板与收尾口径见 \`devflow-team-d
 // needs the ordering/back-fill/rework rules, while the chat entry only needs
 // scope judging. Two smaller skills load faster than one 7k monolith, and the
 // chat entry no longer pays for rules it never uses.
-const TEAM_DISPATCH_CONTENT = `# DevFlow 派发手册（根卡主控用）
+const TEAM_DISPATCH_CONTENT = `# DevFlow 派发手册（当前会话或看板主控用）
+
+会话入口：devflow_team 返回 executionMode: current-session 时，当前会话用 \`devflow_subagent\` 派发，agent_preset 取子卡 mode。不要调用看板 run，也不要用继承当前预设的普通 subagent/subagent_fork 代替角色派发。此入口不要求切换到 liangshen。
+看板入口：由看板手动启动根卡时，独立 liangshen 主控会话仍使用 \`subagent\` 派发，不调用 devflow_team 再建卡。
+会话入口每阶段派发前用 task_board_manage(move-running) 标记对应子卡；看板只作记录，不启动子卡会话。
 
 按依赖顺序推进：需求分析 → 代码开发 → 验证。P4 的验证段是审核 ∥ 测试（并行派发）；P2/P3 的验证段只有测试。
 
@@ -168,7 +172,7 @@ task_board_manage({
 })
 \`\`\`
 
-**回填要在根卡这次执行结束之前做完。** 根卡一结束，看板会把根卡的判定自动写进还没结论的子卡
+**看板入口的回填要在根卡这次执行结束之前做完。** 根卡一结束，看板会把根卡的判定自动写进还没结论的子卡
 （note 是「本次执行由父卡统一判定」），这时剩下的子卡会被打上同一个结果，即使某阶段其实没跑过。
 想让每张子卡的结论是它自己的，就边推进边回填。
 
@@ -207,6 +211,8 @@ P2/P3（子卡 prompt 带「轻量审核」段）时另含审核问题清单：�
 测试失败**或**审核「需修改」时都退回 developer，并说明是断言不符还是环境问题。
 
 ## 收尾
+
+**当前会话入口还必须回填根卡**：先确认所有实际阶段已回填，未执行阶段明确标记跳过并关闭，再用 task_board_manage({ action: 'record-external-outcome', taskId: '<rootTaskId>', result, initiatedBy: '<当前会话 ID>', summary }) 记录整体结论，释放防重复执行拦截。P4 必须审核与测试均通过；P2/P3 必须测试与轻量审核均通过；纯分析或无需改动按实际结论收尾。取消或无法继续时先停止子 agent，实际失败阶段及根卡记 failed 并说明原因，未派发阶段标记跳过并关闭。不要给执行中的其他 Agent 调用 settle，也不要把取消伪装为成功。看板入口的根卡由宿主结算，不额外回填根卡。
 
 先看这次到底有没有改过代码：
 
@@ -335,10 +341,20 @@ export function hideInRolePresets(ctx) {
  */
 function boardResolver(ctx) {
   let captured
+  const guarded = new WeakSet()
+  const prepare = service => {
+    if (!service || typeof service.apply !== 'function' || typeof service.registerExtension !== 'function') return undefined
+    if (!guarded.has(service)) {
+      const dispose = service.registerExtension(createSessionExecutionGuard())
+      if (typeof dispose === 'function') ctx.effect?.(() => dispose)
+      guarded.add(service)
+    }
+    return service
+  }
   const read = () => {
     try {
       const service = ctx.get?.('taskBoard')
-      if (service && typeof service.apply === 'function') return service
+      return prepare(service)
     } catch {
       // treat an unresolved service as absent
     }
@@ -348,7 +364,7 @@ function boardResolver(ctx) {
     try {
       ctx.inject(['taskBoard'], scope => {
         const service = scope?.taskBoard ?? scope?.get?.('taskBoard')
-        if (service && typeof service.apply === 'function') captured = service
+        captured = prepare(service)
       })
     } catch {
       // no injectable scope: fall back to ctx.get at call time
@@ -386,6 +402,7 @@ export function apply(ctx, config = {}) {
   // `tools/pre-execute` with corrective feedback instead of letting it die at
   // dispatch as a bare `Error: unknown tool "..."`. Fail-open by construction.
   registerUnknownToolGuard(ctx)
+  ctx.tools.guard?.(sessionOutcomeGuard)
 
   const getRoot = createRootResolver(ctx)
   const teamAuth = createCommandAuth('/devflow-team', (args, parsed) => ({
@@ -398,6 +415,7 @@ export function apply(ctx, config = {}) {
   ctx.tools.register(createImpactTool({ config: cfg, getRoot }))
   ctx.tools.register(teamAuth.protect(createTeamEntryTool({
     getBoard: boardResolver(ctx),
+    getDelegation: exec => ctx.tools.get?.('devflow_subagent', exec.agent),
     getPresets: () => {
       try {
         return ctx.get('agentPresets')
@@ -455,8 +473,8 @@ export function apply(ctx, config = {}) {
 
   ctx.get('skills')?.register?.({
     name: 'devflow-team-dispatch',
-    description: 'DevFlow 派发手册（根卡主控用）：派发顺序、结论传递、record-external-outcome 回填、settle 兜底、返工四段模板与收尾口径。',
-    whenToUse: '在根卡会话里按流水线用 subagent 派发角色、回填子卡结论或处理返工时加载；判档与建卡见 devflow-team skill。',
+    description: 'DevFlow 派发手册：当前会话或看板主控的角色派发、结论传递、结果回填、返工与收尾。',
+    whenToUse: '当前会话拿到 devflow_team 派发计划后，或看板根卡会话派发角色、回填结论与处理返工时加载；判档与建卡见 devflow-team skill。',
     content: TEAM_DISPATCH_CONTENT,
     source: 'runtime',
     invocation: { modelInvocable: true, userInvocable: true },
