@@ -3,14 +3,34 @@ const teams = new WeakMap()
 
 export function isSessionTeamActive(task) {
   return task?.integrations?.[SESSION_EXTENSION_ID]?.active === true
-    && !task.executions?.some(execution => execution.endedAt !== undefined)
+    && !task.executions?.slice(task.integrations[SESSION_EXTENSION_ID].executionBaseline ?? 0)
+      .some(execution => execution.endedAt !== undefined)
+}
+
+export function findSessionTeam(board, sessionId, exceptRootTaskId) {
+  if (!sessionId) return undefined
+  // Persistent ownership survives new Agent objects and must be checked after awaits.
+  return board.snapshot?.().tasks?.find(task => {
+    if (task.parentId || task.id === exceptRootTaskId) return false
+    const checkpoint = task.integrations?.['devflow-checkpoint']
+    const latest = task.executions?.at(-1)
+    return (isSessionTeamActive(task) && task.integrations[SESSION_EXTENSION_ID].sessionId === sessionId)
+      || ((checkpoint || task.tags?.some(tag => tag.name === 'DevFlow'))
+        && latest?.sessionId === sessionId && latest.endedAt === undefined
+        && (!checkpoint || checkpoint.phase === 'ready' || checkpoint.ownerSessionId === sessionId))
+  })
 }
 
 export function currentSessionTeam(agent) {
   const team = agent && teams.get(agent)
   if (!team) return undefined
   const root = team.board.snapshot().tasks?.find(task => task.id === team.rootTaskId)
-  if (!isSessionTeamActive(root)) {
+  const id = agent.session?.id ?? agent.session?.header?.id
+  const checkpoint = root?.integrations?.['devflow-checkpoint']
+  const boardExecution = root?.executions?.at(-1)
+  const ownedSession = isSessionTeamActive(root) && root.integrations[SESSION_EXTENSION_ID].sessionId === id
+  const ownedBoard = checkpoint?.executionMode === 'board' && boardExecution?.sessionId === id && boardExecution.endedAt === undefined
+  if ((!ownedSession && !ownedBoard) || (checkpoint && checkpoint.ownerSessionId !== id)) {
     teams.delete(agent)
     return undefined
   }
@@ -21,8 +41,8 @@ export function bindSessionTeam(agent, board, rootTaskId, presets) {
   teams.set(agent, { board, rootTaskId, presets })
 }
 
-export function sessionTeamIntegration(sessionId) {
-  return { [SESSION_EXTENSION_ID]: { active: true, sessionId } }
+export function sessionTeamIntegration(sessionId, executionBaseline = 0) {
+  return { [SESSION_EXTENSION_ID]: { active: true, sessionId, executionBaseline } }
 }
 
 export function sessionOutcomeGuard(exec) {

@@ -591,7 +591,7 @@ test('当前会话接管被拒时根卡标 failed', async () => {
   // run 被看板拒绝
   const originalApply = board.apply
   board.apply = (requestId, action, initiator) => {
-    if (action.kind === 'update' && action.patch.integrations) throw new Error('claim refused')
+    if (action.kind === 'update' && action.patch.integrations?.['devflow-session']) throw new Error('claim refused')
     return originalApply(requestId, action, initiator)
   }
   const result = await toolFor(board).execute(args({ requirement: '加导出' }), exec)

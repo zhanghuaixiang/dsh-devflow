@@ -156,6 +156,32 @@ test('无需改动必须有结构化分析依据和明确跳过，裸 move-done 
   assert.equal((await f.check()).ok, true)
 })
 
+test('取消等跳过原因或实际执行过的阶段不能绕过成功门禁', async () => {
+  for (const reason of ['跳过：取消', '跳过：无需改动']) {
+    const f = fixture('P3')
+    await f.record('analyst', { decision: 'no_changes' })
+    for (const task of f.tasks.slice(2)) {
+      task.status = 'done'
+      task.tags.push({ name: reason })
+    }
+    if (reason === '跳过：无需改动') f.tasks[2].executions.push({ id: 'bare-failure', endedAt: 3, result: 'failed' })
+    assert.equal((await f.check()).ok, false)
+  }
+})
+
+test('Git 故障时仍可保存已派发阶段的失败证据，但不能记录通过', async () => {
+  const f = fixture('P2')
+  await f.record('developer')
+  const tool = createTeamResultTool({ ...f.dependencies, getVersion: async () => { throw new Error('Git unavailable') } })
+  const args = { action: 'record', rootTaskId: 'root', taskId: 'tester',
+    result: value('devflow-tester', { pipeline: 'P2', verdict: 'blocked', pending: ['Git unavailable'], tests: [{ command: 'git status', exitCode: null, summary: 'Git unavailable' }] }) }
+  const saved = await tool.execute(args, f.exec)
+  assert.equal(saved.ok, true)
+  assert.deepEqual(saved.result.pending, ['Git unavailable'])
+  args.result = value('devflow-tester', { pipeline: 'P2' })
+  assert.equal((await tool.execute(args, f.exec)).ok, false)
+})
+
 test('结构化数据必须对应最新真实执行记录，裸结果覆盖或跨运行记录均失效', async () => {
   const f = fixture('P2', 'board')
   await f.record('developer')
@@ -247,8 +273,12 @@ test('Git 指纹覆盖已暂存、未暂存及未跟踪内容，整理暂存不�
     await writeFile(join(root, 'new.js'), 'first\n')
     const added = await workspaceVersion(root)
     assert.ok(added.files.includes('new.js'))
+    git('add', 'new.js')
+    assert.equal((await workspaceVersion(root)).codeVersion, added.codeVersion)
     await writeFile(join(root, 'new.js'), 'other\n')
     assert.notEqual((await workspaceVersion(root)).codeVersion, added.codeVersion)
+    git('add', 'new.js')
+    git('rm', '--cached', 'new.js')
     await rm(join(root, 'new.js'))
     assert.equal((await workspaceVersion(root)).codeVersion, modified.codeVersion)
   } finally {

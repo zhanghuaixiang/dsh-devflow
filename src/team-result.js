@@ -3,7 +3,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { lstat, readFile, readlink } from 'node:fs/promises'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { currentSessionTeam, isSessionTeamActive } from './team-session.js'
+import { currentSessionTeam, findSessionTeam, isSessionTeamActive } from './team-session.js'
+import { bindSessionTeam } from './team-session.js'
+import { checkpointOf, continueCheckpointDeveloper, updateCheckpointResult, writeCheckpoint } from './team-checkpoint.js'
 
 export const RESULT_INTEGRATION = 'devflow-results'
 const runFile = promisify(execFile)
@@ -115,24 +117,40 @@ export async function workspaceVersion(root) {
   const diff = await git(repo, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--binary', 'HEAD', '--'])
   assert(!/^\+Subproject commit [a-f0-9]{40,64}-dirty$/m.test(String(diff)),
     '子模块有未提交改动，父仓库指纹不足以校验内容；请在子模块工作区执行协作。')
-  const tracked = String(await git(repo, ['diff', '--name-only', '-z', 'HEAD', '--'])).split('\0').filter(Boolean)
+  const tracked = String(await git(repo, ['diff', '--no-renames', '--name-only', '-z', 'HEAD', '--'])).split('\0').filter(Boolean)
   const untracked = String(await git(repo, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean).sort()
-  const hash = createHash('sha256').update(head).update(diff)
+  const paths = [...new Set([...tracked, ...untracked])].sort()
+  assert(paths.length <= 2000, '变更文件过多，无法可靠计算代码版本；请先整理工作区。')
+  const hash = createHash('sha256').update(head)
   let bytes = 0
-  for (const path of untracked) {
+  // Hash working tree content in one representation, independent of staging.
+  for (const path of paths) {
     const file = resolve(repo, path)
     assert(!relative(repo, file).startsWith('..') && !isAbsolute(relative(repo, file)), '版本指纹文件越界。')
-    const stat = await lstat(file)
+    const stat = await lstat(file).catch(error => {
+      if (error.code === 'ENOENT') return undefined
+      throw error
+    })
+    if (!stat) {
+      hash.update(JSON.stringify([path, 'deleted']))
+      continue
+    }
+    if (stat.isDirectory()) {
+      hash.update(JSON.stringify([path, 'submodule', String(await git(file, ['rev-parse', 'HEAD'])).trim()]))
+      continue
+    }
     bytes += stat.size
-    assert(bytes <= 20 * 1024 * 1024 && untracked.length <= 2000, '未跟踪文件过多，无法可靠计算代码版本；请先整理工作区。')
+    assert(bytes <= 20 * 1024 * 1024, '变更内容过大，无法可靠计算代码版本；请先整理工作区。')
     const content = stat.isSymbolicLink() ? await readlink(file) : await readFile(file)
-    hash.update(JSON.stringify([path, stat.mode, stat.size])).update(content)
+    hash.update(JSON.stringify([path, stat.isSymbolicLink() ? 'symlink' : 'file', stat.mode & 0o111, stat.size])).update(content)
   }
-  const files = [...new Set([...tracked, ...untracked])].map(path => relative(root, resolve(repo, path)).replace(/\\/g, '/')).filter(pathValid)
+  const files = paths.map(path => relative(root, resolve(repo, path)).replace(/\\/g, '/')).filter(pathValid)
   return { codeVersion: `sha256:${hash.digest('hex')}`, files }
 }
 
 export function resultRunId(root) {
+  const checkpoint = checkpointOf(root)
+  if (checkpoint) return checkpoint.runId
   if (isSessionTeamActive(root)) return `session:${root.integrations['devflow-session'].sessionId}`
   const latest = root.executions?.at(-1)
   return latest && latest.endedAt === undefined ? `board:${latest.id}` : undefined
@@ -147,6 +165,9 @@ export function stageRecord(task, runId) {
 }
 
 export function validateRootResults(root, tasks, version) {
+  const checkpoint = checkpointOf(root)
+  if (checkpoint) assert(!Object.values(checkpoint.stages).some(stage => ['starting', 'running', 'uncertain'].includes(stage.status)),
+    '仍有在途或状态未知的阶段，不能使用旧结果结束根卡。')
   const pipeline = root.tags?.find(tag => /^P[1-4]$/.test(tag.name))?.name
   assert(pipeline, '根卡没有有效协作档位。')
   const roles = {
@@ -166,7 +187,7 @@ export function validateRootResults(root, tasks, version) {
   for (const role of roles) {
     const task = card(role)
     if (noChanges && role !== 'devflow-analyst' && task.status === 'done'
-      && !stageRecord(task, runId) && task.tags?.some(tag => tag.name.startsWith('跳过：'))) continue
+      && !task.executions?.length && task.tags?.some(tag => tag.name === '跳过：无需改动')) continue
     const value = stageRecord(task, runId)
     assert(value, `阶段 ${role} 没有本次执行的结构化结果。`)
     validateStageResult(value, role, pipeline)
@@ -174,6 +195,7 @@ export function validateRootResults(root, tasks, version) {
     if (role !== 'devflow-analyst' || noChanges || pipeline === 'P1') {
       assert(value.codeVersion === version.codeVersion, `阶段 ${role} 的代码版本已过期，必须重新验证。`)
     }
+    if (checkpoint && role !== 'devflow-analyst') assert(value.round === checkpoint.round, '阶段结果不属于检查点的最新轮次。')
     if (role === 'devflow-reviewer' || role === 'devflow-tester') {
       assert(developer?.verdict === 'passed' && value.round === developer.round && value.codeVersion === developer.codeVersion,
         '审核或测试不属于最新开发轮次，不能沿用返工前结果。')
@@ -189,6 +211,9 @@ function coordinator(board, rootTaskId, exec) {
   const id = session?.id ?? session?.header?.id
   const team = currentSessionTeam(exec?.agent)
   const active = root.executions?.at(-1)
+  const checkpoint = checkpointOf(root)
+  assert(!findSessionTeam(board, id, root.id), '当前会话已有其他协作，不能覆盖主控绑定。')
+  if (checkpoint && checkpoint.phase !== 'ready') assert(checkpoint.ownerSessionId === id, '检查点属于另一主控会话，请先显式恢复。')
   const ownsSession = team?.rootTaskId === root.id && root.integrations?.['devflow-session']?.sessionId === id
   const ownsBoard = !isSessionTeamActive(root) && active?.sessionId === id && active?.endedAt === undefined
   assert(id && (ownsSession || ownsBoard), '仅当前协作主控可以读取或回填结果，不能操作其他团队。')
@@ -202,7 +227,7 @@ export function createTeamResultTool({ getBoard, getRoot, getVersion = workspace
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['snapshot', 'record', 'check'] },
+        action: { type: 'string', enum: ['snapshot', 'record', 'check', 'continue'] },
         rootTaskId: { type: 'string' }, taskId: { type: 'string' }, result: STAGE_RESULT_SCHEMA,
       },
       required: ['action', 'rootTaskId'],
@@ -216,15 +241,37 @@ export function createTeamResultTool({ getBoard, getRoot, getVersion = workspace
         const board = await getBoard()
         assert(board, '任务看板不可用。')
         let context = coordinator(board, args.rootTaskId, exec)
-        const version = await getVersion(getRoot(exec))
+        const needsVersion = args.action !== 'record' || args.result?.verdict === 'passed'
+        const version = needsVersion ? await getVersion(getRoot(exec)) : undefined
         context = coordinator(board, args.rootTaskId, exec)
+        if (args.action === 'continue') {
+          const continuation = continueCheckpointDeveloper(board, context.root.id, args.taskId, context.sessionId, version.codeVersion)
+          return { ok: true, message: '已先保存第 2 轮检查点，再用 send_message 向原开发 Agent 发送返工指令。', ...continuation }
+        }
         if (args.action === 'snapshot') {
+          const checkpoint = checkpointOf(context.root)
+          if (checkpoint) {
+            if (checkpoint.phase === 'ready') {
+              checkpoint.ownerSessionId = context.sessionId
+              checkpoint.executionMode = 'board'
+              checkpoint.phase = 'active'
+            }
+            checkpoint.codeVersion = version.codeVersion
+            writeCheckpoint(board, context.root.id, checkpoint, context.sessionId)
+            bindSessionTeam(exec.agent, board, context.root.id, Object.values(checkpoint.stages).map(stage => stage.role))
+          }
           const stages = context.tasks.filter(task => task.parentId === context.root.id && !task.archivedAt)
             .map(task => ({ taskId: task.id, role: task.mode ?? '', result: stageRecord(task, context.runId) ?? null }))
-          return { ok: true, message: '派发时原样传入版本和上游结果；测试结束不能换成新版本冒充已验证。', ...version, stages }
+          return { ok: true, message: '派发时原样传入版本和上游结果；测试结束不能换成新版本冒充已验证。', ...version, stages,
+            checkpoint: checkpointOf(board.snapshot().tasks.find(task => task.id === context.root.id)) ?? null }
         }
         if (args.action === 'check') {
           validateRootResults(context.root, context.tasks, version)
+          const checkpoint = checkpointOf(context.root)
+          if (checkpoint) {
+            checkpoint.phase = 'ready-to-finish'
+            writeCheckpoint(board, context.root.id, checkpoint, context.sessionId)
+          }
           return { ok: true, message: '所有阶段通过，轮次与代码版本一致。', codeVersion: version.codeVersion }
         }
         assert(args.action === 'record', '未知结果动作。')
@@ -232,6 +279,17 @@ export function createTeamResultTool({ getBoard, getRoot, getVersion = workspace
         assert(task, '阶段卡不属于当前根卡。')
         const pipeline = context.root.tags?.find(tag => /^P[1-4]$/.test(tag.name))?.name
         const value = validateStageResult(args.result, task.mode, pipeline)
+        const checkpoint = checkpointOf(context.root)
+        if (checkpoint) {
+          assert(checkpoint.phase !== 'ready', '看板派发前必须先 snapshot 初始化检查点。')
+          const state = checkpoint.stages[task.id]
+          assert(state && state.role === task.mode, '阶段卡与检查点不一致。')
+          assert(['starting', 'running', 'uncertain'].includes(state.status), '阶段尚未登记派发或已经结束，不能回填；返工请先 continue 或 devflow_subagent。')
+          assert(state.round === value.round, '结果轮次不属于在途阶段。')
+          if (task.mode === 'devflow-reviewer' || task.mode === 'devflow-tester') {
+            assert(state.codeVersion === value.codeVersion, '验证结果必须使用派发时的代码版本，不能事后换指纹。')
+          }
+        }
         const previous = stageRecord(task, context.runId)
         if (task.mode === 'devflow-analyst') assert(value.round === 1, '分析阶段只记录首轮。')
         if (task.mode === 'devflow-developer') {
@@ -258,11 +316,40 @@ export function createTeamResultTool({ getBoard, getRoot, getVersion = workspace
           [RESULT_INTEGRATION]: { schemaVersion: 1, runId: context.runId, executionId: execution.id, value },
         } } }, context.sessionId)
         assert(stageRecord(snapshot.tasks?.find(item => item.id === task.id), context.runId), '看板未保留结构化结果，不能作为通过依据。')
+        updateCheckpointResult(board, context.root.id, task.id, context.sessionId, value)
         return { ok: true, message: '结构化阶段结果已回填。', taskId: task.id, result: value }
       } catch (error) {
         return { ok: false, message: error?.message ?? String(error) }
       }
     },
+  }
+}
+
+export function createCheckpointDelegationGuard(getBoard) {
+  return async exec => {
+    if (!['subagent', 'subagent_fork', 'send_message'].includes(exec?.name)) return undefined
+    const id = exec?.agent?.session?.id ?? exec?.agent?.session?.header?.id
+    if (!id) return undefined
+    const board = await getBoard()
+    const root = board?.snapshot().tasks?.find(task => {
+      return !task.parentId && Object.hasOwn(task.integrations ?? {}, 'devflow-checkpoint') && (
+        (isSessionTeamActive(task) && task.integrations['devflow-session'].sessionId === id)
+        || (task.executions?.at(-1)?.sessionId === id && task.executions.at(-1).endedAt === undefined)
+      )
+    })
+    if (!root) return undefined
+    let checkpoint
+    try {
+      checkpoint = checkpointOf(root)
+    } catch (error) {
+      return `不能继续派发：${error?.message ?? error}`
+    }
+    if (exec.name === 'send_message') {
+      const stage = Object.values(checkpoint.stages).find(item => item.subagentName === exec.arguments?.agent)
+      return stage && ['passed', 'failed', 'blocked'].includes(stage.status)
+        ? '已结束的阶段不能直接续聊修改代码；开发返工先 devflow_result(continue) 保存第 2 轮检查点。' : undefined
+    }
+    return '检查点团队统一使用 devflow_subagent 派发，以保存子 Agent 标识；不要绕过持久化派发。'
   }
 }
 

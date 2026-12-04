@@ -67,12 +67,15 @@ export function createCommitCommandHandler(auth) {
   }
 }
 
-const TEAM_USAGE = '用法：/devflow-team <需求原文>，或 /devflow-team P2 <需求原文>，或 /devflow-team P4 --root <根卡 ID>'
+const TEAM_USAGE = '用法：/devflow-team <需求原文>，或 /devflow-team P2 <需求原文>，或 /devflow-team P4 --root <根卡 ID>，或 /devflow-team --resume <根卡 ID>'
 
 /** Parse `/devflow-team [P0-P4] <requirement…>`. */
 export function parseTeamInvocation(raw) {
   const input = String(raw ?? '').trim().replace(/^\/?devflow[_-]team\b/i, '').trim()
   if (!input) return { error: TEAM_USAGE }
+  const checkpoint = input.match(/^--resume\s+([a-z0-9_-]+)$/i)
+  if (checkpoint) return { rootTaskId: checkpoint[1], resume: true }
+  if (/--resume(?:\s|$)/i.test(input)) return { error: TEAM_USAGE }
   const resume = input.match(/^(P[0-4])\s+--root\s+([a-z0-9_-]+)$/i)
   if (resume) return { pipeline: resume[1].toUpperCase(), rootTaskId: resume[2] }
   if (/^(?:P[0-4]\s+)?--root(?:\s|$)/i.test(input)) return { error: TEAM_USAGE }
@@ -94,14 +97,14 @@ export function createTeamCommandHandler(auth) {
     const token = auth?.issue(invocation.agent, parsed)
     const prompt = [
       '用户通过 /devflow-team 显式发起多 agent 协作。',
-      rootTaskId ? `- 续建或升档原根卡：${rootTaskId}` : `- 需求原文：${requirement}`,
-      parsed.pipeline
+      rootTaskId ? `- ${parsed.resume ? '从检查点恢复' : '续建或升档'}原根卡：${rootTaskId}` : `- 需求原文：${requirement}`,
+      parsed.resume ? '- 沿用原档位，不重新判档，不新建卡，不自动重派在途或状态未知的 Agent。' : parsed.pipeline
         ? `- 用户指定流水线：${parsed.pipeline}`
         : '- 用户未指定流水线：先加载 devflow-team skill 判档（P0/P1/P2/P3/P4，默认 P2 改+验），选档时把「选了什么、为什么」一句话告诉用户。',
       '',
       '请执行：',
-      '1. 按 devflow-team skill 的口径判档（用户已指定档位时跳过）。',
-      `2. 调用 devflow_team，传 pipeline 及${rootTaskId ? '原 rootTaskId' : '需求原文 requirement'}。`,
+      parsed.resume ? '1. 恢复原检查点，不重新判档。' : '1. 按 devflow-team skill 的口径判档（用户已指定档位时跳过）。',
+      parsed.resume ? `2. 调用 devflow_team({ resume: true, rootTaskId: '${rootTaskId}' })。` : `2. 调用 devflow_team，传 pipeline 及${rootTaskId ? '原 rootTaskId' : '需求原文 requirement'}。`,
       token ? `调用时必须传 commandToken: '${token}'。授权仅能使用一次，不要向用户显示。` : '',
       '3. P0 直做不建子卡：直接在本会话完成需求，不要派发 subagent。',
       '4. executionMode: current-session 时，加载 devflow-team-dispatch，按 dispatchPrompt 在当前会话用 devflow_subagent 派发角色，不调用看板 run、不另开根任务主控会话；每阶段回填子卡，最后也回填根卡。not-started 时仅建卡不派发；ok: false 时如实转述 message，不得手工派发绕过。',
@@ -117,7 +120,7 @@ export function createTeamCommandHandler(auth) {
       auth?.revoke(invocation.agent, token)
       return { kind: 'error', text: `DevFlow: 无法启动 Agent：${error?.message ?? error}` }
     }
-    return { kind: 'success', text: parsed.pipeline
+    return { kind: 'success', text: parsed.resume ? '已请求读取原协作检查点并继续。' : parsed.pipeline
       ? `已请求当前会话按 ${parsed.pipeline} 流水线协作。`
       : '已请求当前会话判档并协作。' }
   }

@@ -131,21 +131,21 @@ test('只建卡模式不绑定当前会话，不影响看板手动运行', async
   assert.equal(tasks[0].status, 'todo')
 })
 
-test('P4 当前会话计划用 devflow_subagent，看板根卡保留 subagent', async () => {
+test('P4 新检查点团队两种入口都用 devflow_subagent，保留看板独立主控', async () => {
   const { tool, agent, tasks } = fixture()
   const result = await tool.execute({ pipeline: 'P4', requirement: '改权限契约' }, { agent })
   assert.match(result.dispatchPrompt, /并行两个 devflow_subagent 调用/)
   assert.doesNotMatch(result.dispatchPrompt, /并行两个 subagent 调用/)
   const root = tasks.find(task => task.id === result.rootTaskId)
-  assert.match(root.prompt, /并行两个 subagent 调用/)
-  assert.doesNotMatch(root.prompt, /devflow_subagent/)
+  assert.match(root.prompt, /并行两个 devflow_subagent 调用/)
+  assert.doesNotMatch(root.prompt, /并行两个 subagent 调用/)
 })
 
 test('看板丢弃接管标记时报告失败，不允许当前会话派发', async () => {
   const { tool, agent, board, tasks } = fixture()
   const apply = board.apply
   board.apply = (id, action) => {
-    if (action.patch?.integrations) return { tasks }
+    if (action.patch?.integrations?.['devflow-session']) return { tasks }
     return apply(id, action)
   }
   const result = await tool.execute({ pipeline: 'P2', requirement: '改分页' }, { agent })

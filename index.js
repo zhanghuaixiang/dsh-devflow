@@ -5,7 +5,7 @@ import { createCommandAuth } from './src/command-auth.js'
 import { resolveConfig } from './src/config.js'
 import { registerUnknownToolGuard } from './src/unknown-tool-guard.js'
 import { createSessionExecutionGuard, sessionOutcomeGuard } from './src/team-session.js'
-import { createStructuredOutcomeGuard, createTeamResultTool } from './src/team-result.js'
+import { createCheckpointDelegationGuard, createStructuredOutcomeGuard, createTeamResultTool } from './src/team-result.js'
 
 export const name = 'devflow'
 export const inject = ['tools']
@@ -111,6 +111,7 @@ const TEAM_SKILL_CONTENT = `# DevFlow 团队编排手册
 \`pipeline\` 是必填的：漏传会直接报 \`missing-pipeline\`，不会替你默认成四段。
 不发指令就在本会话直接做，不得用手工派发绕过。start:false 仅建卡，之后从看板手动运行仍由独立 liangshen 主控会话执行。当前会话协作期间，看板不能重复启动根卡或子卡；标签不会自动建队。
 未执行的根卡需要续建或升档时，由用户发送 \`/devflow-team P4 --root <根卡 ID>\`（同档续建则传原档位）。
+已执行任务中断后，由用户显式发送 \`/devflow-team --resume <根卡 ID>\`，带一次性授权调用 \`devflow_team({ resume:true, rootTaskId })\`。恢复沿用原档位，不新建卡、不从首段重跑。
 
 单文件小修不要建卡，你自己直接做。
 
@@ -145,6 +146,18 @@ const TEAM_DISPATCH_CONTENT = `# DevFlow 派发手册（当前会话或看板主
 会话入口：devflow_team 返回 executionMode: current-session 时，当前会话用 \`devflow_subagent\` 派发，agent_preset 取子卡 mode。不要调用看板 run，也不要用继承当前预设的普通 subagent/subagent_fork 代替角色派发。此入口不要求切换到 liangshen。
 看板入口：由看板手动启动根卡时，独立 liangshen 主控会话仍使用 \`subagent\` 派发，不调用 devflow_team 再建卡。
 会话入口每阶段派发前用 task_board_manage(move-running) 标记对应子卡；看板只作记录，不启动子卡会话。
+
+新任务根卡带 \`devflow-checkpoint\` 时覆盖上面的旧派发规则：两种入口先 \`devflow_result(snapshot)\`，再统一用 \`devflow_subagent\`。snapshot 为看板主控绑定适配器；它在原生启动前保存轮次、版本和唯一子 Agent 名称，不覆盖普通预设。只有没有检查点的历史看板卡继续用普通 subagent。
+
+## 检查点恢复
+
+用户显式发送 \`/devflow-team --resume <根卡 ID>\` 后，带一次性授权调用 \`devflow_team({ resume:true, rootTaskId })\`。沿用原档位，不传新需求、不升档、不新建卡。优先回原会话恢复；跨会话必须由宿主确认旧主控不在线，且没有未回填的在途 Agent，不能由模型代填“已停止”。
+
+按返回计划操作：reuse 原样带入持久化 result；pending 按依赖派发；wait 等原 Agent；recover-result 用原名称回原子会话取最终结果并回填，不重新做代码；unknown 拒绝猜测，先核对原会话；blocked/stale 如实说明，按原有最多一次返工规则处理。目录不明或派发后出错时保留 uncertain，不自动清除锁或重复启动。
+
+阶段结果已存而根检查点写入中断时，恢复会核对执行 ID 与轮次并重建状态；首轮结果不能覆盖已启动的第 2 轮。续跑仍需 check 校验当前版本和工作流，不能只看卡片列状态。
+
+开发返工优先续聊同一个子会话：先 \`devflow_result({ action:'continue', rootTaskId, taskId:'<开发卡>' })\` 保存第 2 轮在途状态，ok:true 后再 \`send_message\` 给返回的 subagentName。没有先保存检查点，不得直接给已结束阶段发新工作；需要新开发 Agent 时用 devflow_subagent，它也会先登记第 2 轮。原子会话属于旧主控时不能按新主控的相对名称续聊。续聊失败或状态未知不得自动重派。
 
 按依赖顺序推进：需求分析 → 代码开发 → 验证。P4 的验证段是审核 ∥ 测试（并行派发）；P2/P3 的验证段只有测试。
 
@@ -441,17 +454,29 @@ export function apply(ctx, config = {}) {
   const getRoot = createRootResolver(ctx)
   const getBoard = boardResolver(ctx)
   ctx.tools.guard?.(createStructuredOutcomeGuard({ getBoard, getRoot }))
+  ctx.tools.guard?.(createCheckpointDelegationGuard(getBoard))
   const teamAuth = createCommandAuth('/devflow-team', (args, parsed) => ({
     ...args,
     requirement: parsed.requirement,
     rootTaskId: parsed.rootTaskId,
-    pipeline: parsed.pipeline ?? args.pipeline,
+    pipeline: parsed.resume ? undefined : parsed.pipeline ?? args.pipeline,
+    resume: parsed.resume === true,
   }))
 
   ctx.tools.register(createImpactTool({ config: cfg, getRoot }))
   ctx.tools.register(createTeamResultTool({ getBoard, getRoot }), { when: hideInRolePresets(ctx) })
   ctx.tools.register(teamAuth.protect(createTeamEntryTool({
     getBoard,
+    getRoot,
+    getActivity: sessionId => {
+      const sessions = ctx.get?.('sessions')
+      return typeof sessions?.get === 'function' ? sessions.get(sessionId) ? 'running' : 'inactive' : 'unknown'
+    },
+    listSubagents: (sessionId, signal) => {
+      const service = ctx.get?.('subagents') ?? ctx.subagents
+      if (typeof service?.listDescendants !== 'function') throw new Error('宿主缺少子 Agent 持久化目录查询接口。')
+      return service.listDescendants(sessionId, signal)
+    },
     getDelegation: exec => ctx.tools.get?.('devflow_subagent', exec.agent),
     getPresets: () => {
       try {
@@ -465,8 +490,8 @@ export function apply(ctx, config = {}) {
   const commands = ctx.get('commands')
   commands?.register?.({
     name: 'devflow-team',
-    description: '显式发起多 agent 协作：判档、建卡、按流水线分派角色。/devflow-team [P0-P4] <需求原文>',
-    input: { hint: '[P0-P4] <需求原文>' },
+    description: '显式发起或恢复多 Agent 协作：/devflow-team [P0-P4] <需求原文>；--resume <根卡 ID> 从检查点续跑。',
+    input: { hint: '[P0-P4] <需求原文> | --resume <根卡 ID>' },
     handler: createTeamCommandHandler(teamAuth),
   })
   commands?.register?.({

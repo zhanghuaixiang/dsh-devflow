@@ -480,6 +480,37 @@ test('续建必须从斜杠命令指定原根卡和档位', () => {
   assert.ok(parseTeamInvocation('--root root-123').error)
 })
 
+test('恢复授权绑定原根卡和恢复意图，不接受模型改档或普通授权升级', async () => {
+  const { context, tools, commands } = registrationContext()
+  const get = context.get
+  let creates = 0
+  const board = {
+    snapshot: () => ({ tasks: [{ id: 'root-123', tags: [{ name: 'DevFlow' }, { name: 'P2' }], executions: [] }] }),
+    registerExtension() {},
+    apply() { creates++; throw new Error('Create denied') },
+  }
+  context.get = name => name === 'taskBoard' ? board : get(name)
+  context.tools.get = () => ({})
+  applyMain(context)
+  const tool = tools.get('devflow_team').tool
+  assert.equal(tool.parameters.required.includes('pipeline'), false)
+  const messages = []
+  const agent = { session: { id: 'owner' }, steer: message => messages.push(message) }
+  const handler = commands.get('devflow-team').handler
+  const token = () => messages.at(-1).content[0].text.match(/commandToken: '([^']+)'/)[1]
+  assert.equal((await handler({ rawInput: '--resume root-123', agent })).kind, 'error')
+  assert.equal((await handler({ commandId: 'host', rawInput: '--resume root-123', agent })).kind, 'success')
+  assert.match(messages.at(-1).content[0].text, /不新建卡/)
+  const resumed = await tool.execute({ commandToken: token(), rootTaskId: 'forged', pipeline: 'P4', resume: false }, { agent })
+  assert.equal(resumed.reason, 'resume-refused')
+  assert.match(resumed.message, /没有运行中的检查点/)
+  assert.equal(creates, 0)
+  await handler({ commandId: 'host', rawInput: 'P2 Change feature', agent })
+  const created = await tool.execute({ commandToken: token(), resume: true, rootTaskId: 'root-123' }, { agent })
+  assert.equal(created.reason, 'board-refused')
+  assert.equal(creates, 1)
+})
+
 test('主插件只挂载会话防重复执行拦截，不挂载看板自动展开入口', () => {
   const { context } = registrationContext()
   let registered = 0

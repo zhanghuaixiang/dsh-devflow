@@ -78,7 +78,8 @@
 
                 分派规则：
                 - 新根卡 integrations.devflow-results.schemaVersion 为 1 时使用结构化协议：先加载 devflow-team-dispatch。派发前 devflow_result(snapshot) 获取宿主代码版本与上游 result JSON；子角色最终附完整 result（round/codeVersion/verdict/review/decision/summary/files/pending/tests/issues）。阶段结束必须 devflow_result(record)，它校验并写执行记录，不能用裸 succeeded 摘要替代。开发改动后 snapshot 获取实际版本；审核与测试使用最新开发的 round/codeVersion，结束后不得换成新指纹冒充已验证。返工 round:2，必须重跑同档位验证。收尾先 devflow_result(check)，ok:false 时不得宣称完成。下面的直接阶段 record-external-outcome 仅适用于旧卡；当前会话根卡仍用该动作收尾，看板根卡仍由宿主结算。
-                - 看板入口用 `subagent`，当前会话入口用 `devflow_subagent` 分派；必须填 `agent_preset`，取值只能是 devflow-analyst / devflow-developer / devflow-reviewer / devflow-tester。
+                - 新根卡有 devflow-checkpoint 时，两种入口先 devflow_result(snapshot) 再统一用 devflow_subagent，适配器在原生派发前保存轮次、版本与唯一子 Agent 名称；没有检查点的历史看板卡仍用 subagent。必须填 agent_preset，取值只能是 devflow-analyst / devflow-developer / devflow-reviewer / devflow-tester。
+                - 中断后由用户显式发送 /devflow-team --resume <根卡 ID>，带一次性授权调用 devflow_team({resume:true,rootTaskId})。按返回计划继续：reuse 复用原 result，pending 按依赖派发，wait 等原 Agent，recover-result 回原子会话取结果而不是重做，unknown 先核对不猜停止，blocked/stale 如实说明再按最多一次返工处理。跨会话必须由宿主确认原主控不在线且无未回填在途 Agent，不代传“已停止”。开发续聊返工先 devflow_result(continue) 保存第 2 轮，ok:true 后才 send_message 给原名称。恢复不新建卡、不升档、不自动重派。
                 - **每个阶段派发前用一句话向用户播报进度**（例如「正在派发开发阶段 →」），子 agent 完成后立刻播报该阶段结论要点。用户要随时知道推进到哪一步，不能全程静默直到收尾。
                 - 子 agent 看不到本会话，`prompt` 必须自包含，三样缺一不可：**需求原文 + 上一阶段的结论 + 子卡上的契约**（子卡只写角色使命与预算，需求原文不再落在子卡上，由你在派发时带入）。**上一阶段的结论必须原样拼进子 agent 的 prompt**，缺结论的派发等于让下一段从零重摸；确实没有上游结论时才允许省略，并写明「无上游结论」。子卡 prompt 已带建卡时的 notes，拼接的结论与它重复时只保留最新一份。
                 - 按依赖顺序推进：分析 → 开发 → 验证。P4 的验证段是审核 ∥ 测试并行（都不改源码、互不依赖，拿到开发结论后同时派发）；P2/P3 的验证段只有测试卡，不存在审核卡，不要派发 devflow-reviewer。

@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { PLUGIN_VERSION } from './version.js'
 import { RESULT_INTEGRATION } from './team-result.js'
+import { CHECKPOINT_INTEGRATION, checkpointOf, newCheckpoint } from './team-checkpoint.js'
+import { resumeTeam } from './team-resume.js'
 import {
   bindSessionTeam,
   currentSessionTeam,
+  findSessionTeam,
   isSessionTeamActive,
   sessionTeamIntegration,
   SESSION_DELEGATION_TOOL,
@@ -275,7 +278,7 @@ function subtaskPrompt(role, index, { notes = '', pipeline = DEFAULT_PIPELINE } 
  * `P0` is special-cased: it builds no cards, so the root prompt must say "do it
  * yourself" rather than describe a dispatch that has nothing to dispatch.
  */
-function rootPrompt(requirement, subtitle, { pipeline = DEFAULT_PIPELINE, roles, notes = '', delegationTool = 'subagent' } = {}) {
+function rootPrompt(requirement, subtitle, { pipeline = DEFAULT_PIPELINE, roles, notes = '', delegationTool = SESSION_DELEGATION_TOOL, structured = true } = {}) {
   const chosen = resolvePipeline(pipeline)
   const name = chosen.name ?? DEFAULT_PIPELINE
   const pipelineLabel = chosen.pipeline?.label ?? TEAM_PIPELINES[DEFAULT_PIPELINE].label
@@ -318,7 +321,7 @@ function rootPrompt(requirement, subtitle, { pipeline = DEFAULT_PIPELINE, roles,
   // to the persona, so what remains is how *this* pipeline differs from it.
   const steps = [
     `用 task_board_get 读取这 ${roles.length} 张子卡，拿到每张卡的 mode 与 prompt；用 ${delegationTool} 派发，agent_preset 取子卡的 mode，需求原文与上游结论由你在 dispatch prompt 里带入（子卡上没有需求原文）。`,
-    '本任务使用结构化结果协议：派发前 devflow_result(snapshot) 获取 codeVersion 与上游结果；阶段结束用 devflow_result(record) 回填 result JSON，不用裸 succeeded 摘要。收尾先 devflow_result(check)，失败不能宣称完成。开发改动后重新 snapshot 获取实际版本；审核与测试必须使用派发时版本和最新开发 round。',
+    structured ? '本任务使用结构化结果协议：派发前 devflow_result(snapshot) 获取 codeVersion 与上游结果；阶段结束用 devflow_result(record) 回填 result JSON，不用裸 succeeded 摘要。收尾先 devflow_result(check)，失败不能宣称完成。开发改动后重新 snapshot 获取实际版本；审核与测试必须使用派发时版本和最新开发 round。' : '',
     parallelPair
       ? `档位差异点：代码审核与代码测试互不依赖，拿到开发结论后**同时派发**这两个子 agent（并行两个 ${delegationTool} 调用）。并行只约束派发：两个完成通知先后到达时，先到的先回填并播报，不等另一段。`
       : '',
@@ -381,7 +384,7 @@ function renderTeam(value) {
   if (!value.tasks?.length) {
     lines.push(value.message || 'P0 直做：请在本会话直接完成这条需求，不要派发 subagent。')
   } else {
-    lines.push(value.executionMode === 'current-session'
+    lines.push(value.executionMode === 'current-session' || value.reason === 'resumed'
       ? value.dispatchPrompt
       : value.started
       ? `根卡已在运行，看板上会看到 ${value.tasks.length} 张子卡；本会话不需要再派发。`
@@ -422,7 +425,7 @@ function failed(reason, message) {
  * Create board records, then let the invoking session coordinate the work.
  * A prepared card may still be run manually through the board.
  */
-export function createTeamEntryTool({ getBoard, getPresets, getDelegation } = {}) {
+export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRoot, getVersion, getActivity, listSubagents } = {}) {
   return {
     name: 'devflow_team',
     description:
@@ -442,6 +445,10 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation } = {}
         rootTaskId: {
           type: 'string',
           description: '续建或升档时指定尚未执行的 DevFlow 根卡 ID；不传则新建。',
+        },
+        resume: {
+          type: 'boolean',
+          description: '仅 /devflow-team --resume <根卡 ID> 授权时为 true；读取持久化检查点，不新建或升档。',
         },
         title: {
           type: 'string',
@@ -468,7 +475,7 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation } = {}
           description: '默认 true，建卡后在当前会话协作，不调用看板 run。false 仅建卡，留待看板手动运行。P0 忽略此项。',
         },
       },
-      required: ['pipeline'],
+      required: [],
     },
     output: {
       schema: TEAM_SCHEMA,
@@ -477,6 +484,36 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation } = {}
       },
     },
     async execute(args = {}, exec) {
+      if (args.resume === true) {
+        try {
+          const board = await resolveBoard(getBoard)
+          if (!board) throw new Error('任务看板不可用。')
+          const root = board.snapshot().tasks?.find(task => task.id === args.rootTaskId)
+          const pipeline = teamPipelineOf(root)
+          const roles = rolesForPipeline(pipeline)
+          const presetFailure = teamPresetFailure(getPresets, roles, { requireOrchestrator: false })
+          if (presetFailure) return failed(presetFailure.reason, presetFailure.message)
+          if (getDelegation && !getDelegation(exec)) throw new Error('当前会话派发入口不可用，请重载插件。')
+          const resumed = await resumeTeam(args, exec, {
+            board, getRoot, getVersion, getActivity, listSubagents, roles, pipeline,
+            formatPrompt: (task, stages) => {
+              const input = teamCardInput(task.description)
+              return rootPrompt(input.requirement, subtaskList(stages.map(stage => ({ taskId: stage.id, preset: stage.mode,
+                label: roles.find(role => role.preset === stage.mode).label }))),
+                { pipeline, roles, notes: input.notes })
+            },
+          })
+          return {
+            ...failed('', ''), ok: true, reason: 'resumed', message: '已读取检查点，按原阶段继续协作。',
+            pipeline, rootTaskId: resumed.root.id, rootTitle: resumed.root.title,
+            executionMode: resumed.executionMode, dispatchPrompt: resumed.dispatchPrompt,
+            tasks: resumed.stages.map(task => ({ taskId: task.id, preset: task.mode,
+              label: roles.find(role => role.preset === task.mode).label })),
+          }
+        } catch (error) {
+          return { ...failed('resume-refused', `无法恢复：${error?.message ?? error}`), rootTaskId: String(args.rootTaskId ?? '') }
+        }
+      }
       let requirement = String(args.requirement ?? '').trim()
       const targetId = String(args.rootTaskId ?? '').trim()
       if (!requirement && !targetId) {
@@ -521,7 +558,8 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation } = {}
       }
       try {
         const active = currentSessionTeam(exec?.agent)
-        if (active) return failed('session-busy', `当前会话正在执行根卡 ${active.rootTaskId}，请先回填并结束原协作。`)
+          ?? findSessionTeam(board, initiator)
+        if (active) return failed('session-busy', `当前会话正在执行根卡 ${active.rootTaskId ?? active.id}，请先回填并结束原协作。`)
       } catch (error) {
         return failed('board-refused', `无法核对当前协作：${error?.message ?? error}`)
       }
@@ -603,7 +641,13 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation } = {}
           snapshot = apply({
             kind: 'update',
             taskId: rootTaskId,
-            patch: { prompt: rootPrompt(requirement, subtaskList(tasks), { pipeline, roles, notes }) },
+            patch: {
+              prompt: rootPrompt(requirement, subtaskList(tasks), { pipeline, roles, notes }),
+              ...roles.length ? { integrations: {
+                ...findTask(snapshot, rootTaskId)?.integrations,
+                [CHECKPOINT_INTEGRATION]: newCheckpoint({ stages: tasks.map(task => ({ id: task.taskId, mode: task.preset })) }),
+              } } : {},
+            },
           })
         } catch (error) {
           markRootFailed(board, rootTaskId, initiator)
@@ -625,6 +669,19 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation } = {}
           ...failed('result-protocol-unavailable', '看板未保留结构化协议标记，不能派发；请检查看板兼容性。'),
           pipeline, rootTaskId, rootTitle: title, tasks,
         }
+      }
+
+      try {
+        if (roles.length) {
+          const checkpoint = checkpointOf(findTask(snapshot, rootTaskId))
+          if (!checkpoint || Object.keys(checkpoint.stages).length !== roles.length
+            || tasks.some(task => checkpoint.stages[task.taskId]?.role !== task.preset)) {
+            throw new Error('看板未保留完整阶段检查点')
+          }
+        }
+      } catch (error) {
+        markRootFailed(board, rootTaskId, initiator)
+        return { ...failed('checkpoint-unavailable', `无法保存检查点：${error?.message ?? error}`), pipeline, rootTaskId, rootTitle: title, tasks }
       }
 
       const base = {
@@ -668,11 +725,18 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation } = {}
             integrations: {
               ...findTask(snapshot, rootTaskId)?.integrations,
               ...sessionTeamIntegration(initiator),
+              [CHECKPOINT_INTEGRATION]: {
+                ...findTask(snapshot, rootTaskId)?.integrations?.[CHECKPOINT_INTEGRATION],
+                ownerSessionId: initiator, executionMode: 'current-session', phase: 'active',
+              },
             },
           },
         })
         if (!isSessionTeamActive(findTask(snapshot, rootTaskId))) {
           throw new Error('看板未保留当前会话的执行标记')
+        }
+        if (checkpointOf(findTask(snapshot, rootTaskId))?.ownerSessionId !== initiator) {
+          throw new Error('看板未保留检查点主控归属')
         }
         bindSessionTeam(exec.agent, board, rootTaskId, roles.map(role => role.preset))
       } catch (error) {
@@ -794,7 +858,7 @@ export function teamSubtaskPrompt(role, index, options) {
 
 /** Build the root card's prompt. Shared with the board entry. */
 export function teamRootPrompt(requirement, subtitle, options) {
-  return rootPrompt(requirement, subtitle, options)
+  return rootPrompt(requirement, subtitle, { delegationTool: 'subagent', structured: false, ...options })
 }
 
 /** Render the created-card pointer the root prompt carries. Shared with the board entry. */

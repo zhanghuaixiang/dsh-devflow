@@ -186,9 +186,9 @@ devflow_team({ commandToken, requirement: '<需求原文>', pipeline: 'P2', titl
 
 需求讨论、Agent 进度与结果留在当前会话，子 Agent 仍使用独立角色上下文。看板保留根卡与阶段子卡的状态和结论。当前会话协作期间，根卡及子卡的运行请求会被拦截，避免另开主控或重复执行阶段。
 
-`start: false` 只建卡、不派发，方便你先改 prompt 再手动运行根卡。看板手动运行仍会启动独立的 `liangshen` 主控会话，使用原来的 `subagent` 流程。
+`start: false` 只建卡、不派发，方便你先改 prompt 再手动运行根卡。看板手动运行仍会启动独立的 `liangshen` 主控会话。新检查点任务先 snapshot，再用 `devflow_subagent` 记录原生派发状态；历史卡保留原来的 `subagent` 流程。
 
-`devflow_subagent` 复用宿主原生派发与子会话展示，仅对已通过 `/devflow-team` 授权并接管任务的当前 Agent 开放，必须指定本档位的 `agent_preset`。它不覆盖标准预设的工具配置。不要用继承当前预设的普通 `subagent` 或 `subagent_fork` 代替角色派发。
+`devflow_subagent` 复用宿主原生派发与子会话展示，仅对已授权接管的当前 Agent 或执行该根卡的看板主控开放，必须指定本档位的 `agent_preset`。它不覆盖标准预设的工具配置。不要用继承当前预设的普通 `subagent` 或 `subagent_fork` 代替检查点角色派发。
 
 ### 结构化交接与判定
 
@@ -208,9 +208,29 @@ devflow_result({ action: 'check', rootTaskId })
 
 `check` 检查本次执行的完整结果、最新开发轮次与当前代码指纹。返工后即使代码内容未变，也必须重新记录 round:2 的审核/测试。只有分析明确 no_changes 且其他阶段标记跳过时，才允许无需开发验证而成功收尾。
 
-指纹覆盖 Git HEAD、已暂存/未暂存差异及未跟踪文件内容（不含 Git 忽略文件）。目前要求工作区有 Git HEAD；超出读取限额或 Git 不可用时拒绝成功判定，不静默降级。父仓库出现脏子模块时拒绝计算，请在子模块工作区执行协作。它是结果一致性检查，不是工作区沙箱、自动恢复或完整的测试证据采集。
+指纹覆盖 Git HEAD 与全部变更文件的工作区内容（含未跟踪文件，不含 Git 忽略文件），新增文件仅暂存不会改变指纹。目前要求工作区有 Git HEAD；超出读取限额或 Git 不可用时拒绝成功判定，不静默降级。失败/阻塞记录可保留此前的派发版本与证据，不要求 Git 此时仍可读取。父仓库出现脏子模块时拒绝计算，请在子模块工作区执行协作。它是结果一致性检查，不是工作区沙箱或完整的测试证据采集。
 
 当前会话根卡的显式成功回填有执行层护栏；看板根卡的自动结算仍由宿主负责，因此看板主控必须在结束前调用 check 并如实报告失败，不能把这个版本描述成已接管宿主所有自动结算路径。未启用协议的历史卡保留旧摘要流程；尚未执行的卡续建或升档时启用新协议。
+
+### 持久化检查点与续跑
+
+新任务把检查点存入根卡 `integrations.devflow-checkpoint`：工作流 ID、主控会话、阶段状态、开发轮次、代码版本、原生子 Agent 名称和检查点修订号均持久化。派发前先保存 `starting`，原生返回名称后转 `running`；启动中抛错保留 `uncertain`，不假定没有启动。阶段回填后同步检查点。`record` 只接受已登记的在途阶段；未派发或已结束的阶段不能直接回填，也不能直接写第二轮绕过返工登记。
+
+宿主重载或对话中断后，优先在原会话发送：
+
+```text
+/devflow-team --resume <根卡 ID>
+```
+
+这会签发一次性授权并恢复原卡，区别于只针对未执行任务的 `P4 --root` 续建/升档。恢复沿用原档位，不建新卡、不重新判档、不从分析阶段整套重跑。已成功结束的根卡不再恢复；失败或中断的根卡可显式读取检查点继续，原结果仍绑定同一工作流。
+
+恢复计划中的 `reuse` 复用已有结果，`pending` 等依赖满足后派发，`wait` 等现有 Agent，`recover-result` 先从原子会话取回结果，`unknown` 阻塞核对，`blocked/stale` 如实报告失败或过期。若阶段结果已存但根检查点写入中断，恢复会核对执行记录 ID 和轮次后重建状态；已启动第 2 轮不能被首轮通过结果覆盖。
+
+跨会话接管仅在宿主确认旧主控及子 Agent 原所属主控不在线、所有已命名子 Agent 均明确 `inactive`，且没有未回填的在途 Agent 时允许；多次接管仍按原所属会话核对目录。查询缺失或状态未知均拒绝接管。宿主目录的 `inactive` 不等于已成功完成，不能据此伪造通过或自动重派。无检查点的历史任务不推测子 Agent 标识。
+
+开发返工优先续聊原子会话：主控先 `devflow_result({ action:'continue', rootTaskId, taskId })` 保存第 2 轮在途状态，成功后才向返回的 `subagentName` 发 `send_message`。无法续聊且原阶段确实已回填时，才通过 `devflow_subagent` 新派发开发，仍最多两轮。处于 `starting/running/uncertain` 的阶段不能新派发；检查点不自动取消 Agent、清除未知锁或自动重启宿主。
+
+检查点依赖看板自身的持久化，不另建文件数据库，也不接管看板根卡的自动结算。恢复后依然需要真实测试与整体 `check` 校验。
 
 ### 省 token 的约束
 
@@ -236,11 +256,11 @@ devflow_result({ action: 'check', rootTaskId })
 `devflow_team` 的参数：
 
 ```text
-devflow_team({ commandToken, pipeline, requirement?, rootTaskId?, title?, notes?, start? })
+devflow_team({ commandToken, pipeline?, requirement?, rootTaskId?, resume?, title?, notes?, start? })
 ```
 
-- `requirement` 必填；根卡标题默认取它第一行（去掉「新需求」「需求：」之类前缀，截 60 字）；
-- `pipeline` **必填**，取值 `P0` / `P1` / `P2` / `P3` / `P4`（大小写不敏感）。漏传直接返回 `reason: 'missing-pipeline'`，不会替你默认成四段；传错值返回 `unknown-pipeline` 并列出可用值，不会静默降级。
+- 新建时 `requirement` 必填；续建或恢复时读取原卡需求。根卡标题默认取需求第一行（去掉「新需求」「需求：」之类前缀，截 60 字）；
+- 新建或未执行卡续建时 `pipeline` **必填**，取值 `P0` / `P1` / `P2` / `P3` / `P4`（大小写不敏感）。漏传直接返回 `reason: 'missing-pipeline'`；`resume:true` 时从原卡读取档位，不允许改变。
 - `notes` 可选，写进每张子卡 prompt 的上游结论；
 - `title` 覆盖根卡标题；子卡标题为「角色 · 标题」（截 80 字）；
 - `start` 默认 `true`，表示建卡后在当前会话协作，**不是启动看板根卡会话**；传 `false` 仅建卡，留待看板手动运行；
@@ -248,8 +268,8 @@ devflow_team({ commandToken, pipeline, requirement?, rootTaskId?, title?, notes?
 - `P0` 返回 `reason: 'direct'`、`tasks: []`、`started: false`——主控应在本会话直接做完，不派发 subagent；
 - 默认协作返回 `reason: 'current-session'`、`executionMode: 'current-session'`、`started: false` 和 `dispatchPrompt`；`started` 仅表示是否启动了看板主控会话，不代表当前会话没有工作；
 - 看板未启用或不支持防重复启动接口时返回 `reason: 'board-unavailable'`；缺少或损坏的阶段预设会阻止建卡。当前会话入口不依赖 `liangshen`，仅建卡留待看板运行时仍校验该主控预设；
-- 同一会话有未结束的协作时返回 `session-busy`，不能重复建队。回填根卡的最终结果后释放协作；根卡成功需要所有阶段通过或明确跳过。取消或无法继续时停止子 Agent、记录失败原因并收尾，不能只修改列状态；
-- 宿主重载后保留卡片上的会话执行标记，防止意外重复运行；本版本不自动恢复中断的子 Agent。无法继续原会话时，先在看板记录根卡失败结果，再决定是否手动重跑。
+- 同一会话有未结束的协作时返回 `session-busy`，不能重复建队；检查持久化归属，不因重载后 Agent 对象变化失效。恢复在异步核查后再次检查归属，不能覆盖其他团队的主控绑定。回填根卡的最终结果后释放协作；根卡成功需要所有阶段通过或明确跳过。取消或无法继续时停止子 Agent、记录失败原因并收尾，不能只修改列状态；
+- 宿主重载后保留执行标记与检查点。用 `/devflow-team --resume <根卡 ID>` 显式恢复，不自动重启或重派 Agent；在途状态不明时先核对原会话，不能仅修改列状态后重复运行。
 
 **续建和升档**：根卡与子卡均未执行时，发送 `/devflow-team P4 --root <原根卡 ID>`，在同一根卡下补齐阶段。同档续建则传原档位。已经执行的根卡不能原地升档。
 
