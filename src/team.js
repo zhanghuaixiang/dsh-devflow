@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { PLUGIN_VERSION } from './version.js'
+import { RESULT_INTEGRATION } from './team-result.js'
 import {
   bindSessionTeam,
   currentSessionTeam,
@@ -251,6 +252,7 @@ function subtaskPrompt(role, index, { notes = '', pipeline = DEFAULT_PIPELINE } 
     `本阶段（第 ${index} 阶段）：${role.mission}`,
     '',
     role.budget,
+    '结构化交接：主控会传入 round 与 codeVersion。最终回复附 result JSON（round/codeVersion/verdict/review/decision/summary/files/pending/tests/issues），不能只给文字“通过”。tests 每项含 command、exitCode（无法取得时 null）、summary；issues 每项含 path、line、severity（blocking/important/suggestion）、message。保留全部路径、问题与未完成项，不编造退出码。分析 decision 为 change_required/no_changes，其余 not_applicable；仅审核角色及 P2/P3 测试填写 review: passed/changes_requested，其余 not_applicable。你只返回结果，由主控回填。',
   ]
   if (role.preset === 'devflow-tester' && !rolesForPipeline(pipeline).some(item => item.preset === 'devflow-reviewer')) {
     lines.push('', role.lightReview)
@@ -316,6 +318,7 @@ function rootPrompt(requirement, subtitle, { pipeline = DEFAULT_PIPELINE, roles,
   // to the persona, so what remains is how *this* pipeline differs from it.
   const steps = [
     `用 task_board_get 读取这 ${roles.length} 张子卡，拿到每张卡的 mode 与 prompt；用 ${delegationTool} 派发，agent_preset 取子卡的 mode，需求原文与上游结论由你在 dispatch prompt 里带入（子卡上没有需求原文）。`,
+    '本任务使用结构化结果协议：派发前 devflow_result(snapshot) 获取 codeVersion 与上游结果；阶段结束用 devflow_result(record) 回填 result JSON，不用裸 succeeded 摘要。收尾先 devflow_result(check)，失败不能宣称完成。开发改动后重新 snapshot 获取实际版本；审核与测试必须使用派发时版本和最新开发 round。',
     parallelPair
       ? `档位差异点：代码审核与代码测试互不依赖，拿到开发结论后**同时派发**这两个子 agent（并行两个 ${delegationTool} 调用）。并行只约束派发：两个完成通知先后到达时，先到的先回填并播报，不等另一段。`
       : '',
@@ -570,6 +573,7 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation } = {}
               description,
               prompt: rootPrompt(requirement, '', { pipeline, roles, notes }),
               tags,
+              integrations: roles.length ? { [RESULT_INTEGRATION]: { schemaVersion: 1 } } : {},
               applyCardDefaults: true,
             },
           })
@@ -590,7 +594,10 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation } = {}
           if (targetId) apply({
             kind: 'update',
             taskId: rootTaskId,
-            patch: { description, tags, prompt: rootPrompt(requirement, '', { pipeline, roles, notes }) },
+            patch: {
+              description, tags, prompt: rootPrompt(requirement, '', { pipeline, roles, notes }),
+              integrations: { ...originalRoot.integrations, [RESULT_INTEGRATION]: { schemaVersion: 1 } },
+            },
           })
           createTeamSubtasks(board, { rootId: rootTaskId, title, initiator, roles, notes, pipeline, tasks, existingTasks: existingChildren, refreshExisting: Boolean(targetId) })
           snapshot = apply({
@@ -609,6 +616,14 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation } = {}
             sessionDefaultPermission: permissionOf(snapshot),
             maxSubtaskDepth: limitOf(snapshot, 'maxSubtaskDepth'),
           }
+        }
+      }
+
+      if (roles.length && findTask(snapshot, rootTaskId)?.integrations?.[RESULT_INTEGRATION]?.schemaVersion !== 1) {
+        markRootFailed(board, rootTaskId, initiator)
+        return {
+          ...failed('result-protocol-unavailable', '看板未保留结构化协议标记，不能派发；请检查看板兼容性。'),
+          pipeline, rootTaskId, rootTitle: title, tasks,
         }
       }
 
@@ -674,7 +689,7 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation } = {}
         '先加载 devflow-team-dispatch skill，再读取子卡的 mode 与 prompt，按当前档位派发。',
         `当前会话派发工具是 ${SESSION_DELEGATION_TOOL}，agent_preset 取子卡 mode；不要使用继承当前预设的普通 subagent 或 subagent_fork 代替。`,
         rootPrompt(requirement, subtaskList(tasks), { pipeline, roles, notes, delegationTool: SESSION_DELEGATION_TOOL }),
-        `根卡 ID：${rootTaskId}。每阶段派发前用 task_board_manage(move-running) 标记该子卡，结束后 record-external-outcome 回填。`,
+        `根卡 ID：${rootTaskId}。每阶段派发前用 task_board_manage(move-running) 标记该子卡，结束后 devflow_result(record) 校验并回填；不能用普通摘要代替结构化结果。`,
         `完成所有阶段（含明确跳过项）后，用 task_board_manage(record-external-outcome) 回填根卡 ${rootTaskId} 的最终结果与汇总，initiatedBy 填当前会话 ${initiator}；这会释放看板防重复执行拦截。`,
         '任何测试失败或审核需修改均不能记根卡成功；最多返工一次。取消或无法继续时，停止子 agent 后将根卡记录为 failed 并写明原因，不留运行中的卡。',
       ].join('\n')

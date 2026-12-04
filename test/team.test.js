@@ -450,6 +450,21 @@ test('空需求直接拒绝，不碰看板', async () => {
   assert.equal(board.calls.length, 0)
 })
 
+test('看板丢弃结构化协议标记时停止派发，不留下假协作', async () => {
+  const board = fakeBoard()
+  const apply = board.apply
+  board.apply = (id, action, initiator) => {
+    const snapshot = apply(id, action, initiator)
+    for (const task of board.tasks) delete task.integrations?.['devflow-results']
+    return snapshot
+  }
+  const result = await toolFor(board).execute({ pipeline: 'P2', requirement: '改分页' }, exec)
+  assert.equal(result.reason, 'result-protocol-unavailable')
+  assert.equal(result.ok, false)
+  assert.equal(board.tasks[0].status, 'failed')
+  assert.equal(board.calls.some(call => call.action.patch?.integrations?.['devflow-session']), false)
+})
+
 test('看板不存在时给中文提示而不是抛错', async () => {
   const result = await toolFor(undefined).execute(args({ requirement: 'x' }), exec)
   assert.equal(result.ok, false)

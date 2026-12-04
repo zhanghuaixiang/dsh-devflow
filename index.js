@@ -5,6 +5,7 @@ import { createCommandAuth } from './src/command-auth.js'
 import { resolveConfig } from './src/config.js'
 import { registerUnknownToolGuard } from './src/unknown-tool-guard.js'
 import { createSessionExecutionGuard, sessionOutcomeGuard } from './src/team-session.js'
+import { createStructuredOutcomeGuard, createTeamResultTool } from './src/team-result.js'
 
 export const name = 'devflow'
 export const inject = ['tools']
@@ -162,6 +163,37 @@ const TEAM_DISPATCH_CONTENT = `# DevFlow 派发手册（当前会话或看板主
 
 每张子卡都要回填结论，否则看板上它会一直停在运行中：
 
+**新团队使用结构化协议，以下规则优先于旧摘要流程。** 根卡 integrations 中 devflow-results.schemaVersion 为 1 时：
+
+1. 派发前调用 \`devflow_result({ action: 'snapshot', rootTaskId })\`。返回宿主计算的 codeVersion、工作区变更 files，以及各阶段本次执行的 result。将上游 result JSON 原样带入下游 prompt，保留路径、issues 和 pending，不靠摘要猜结论。
+2. 分析 round 固定 1；开发首轮 1，唯一一次返工为 2。开发完成改动后重新 snapshot，把实际版本带入开发 result；审核与测试使用最新开发结果的 round/codeVersion，在派发时固定，结束后不得换成新版本冒充已验证。两者必须使用同一份代码，期间主控不修改源码。
+3. 每段结束调用 \`devflow_result({ action: 'record', rootTaskId, taskId, result })\`，而不是直接 record-external-outcome 写 succeeded。工具校验并写入执行记录及卡片 integrations；ok:false 时不得假定回填成功。
+4. result 必须包含全部字段：
+
+\`\`\`json
+{
+  "round": 1,
+  "codeVersion": "<snapshot 返回的 sha256 指纹>",
+  "verdict": "passed",
+  "review": "not_applicable",
+  "decision": "not_applicable",
+  "summary": "结论与依据",
+  "files": ["src/example.js"],
+  "pending": [],
+  "tests": [{"command": "实际执行的命令", "exitCode": 0, "summary": "实际输出摘要"}],
+  "issues": []
+}
+\`\`\`
+
+verdict 只用 passed/failed/blocked；review 只用 passed/changes_requested/not_applicable。分析 decision 用 change_required/no_changes，其余 not_applicable；仅 reviewer 及 P2/P3 tester 必须填写审核结论，其余 review 为 not_applicable。
+issues 每项为 \`{ path, line, severity: 'blocking'|'important'|'suggestion', message }\`；pending 收集未完成项和待用户决策项。路径使用工作区相对路径，不省略。tests 每项记录命令、真实 exitCode 与输出摘要；没取得退出码填 null，不能猜 0。非执行角色 tests 可以为空，tester 通过必须至少有一条实际命令。
+存在 blocking 问题、changes_requested、pending、非零或未知退出码均不能 passed。failed/blocked 仍保留全部证据，不丢失问题。
+
+5. 无需改动时分析 result 必须 passed 且 decision:no_changes；未派发阶段按原规则追加「跳过：无需改动」并 move-done，不伪造测试结果。其他原因跳过不能作为整体成功依据。
+6. 收尾先 \`devflow_result({ action: 'check', rootTaskId })\`，仅 ok:true 才报告整体通过。工具检查本次执行记录、最新开发轮次及当前代码指纹，不沿用首轮或其他运行的结果。当前会话随后回填根卡 record-external-outcome；看板入口仍由宿主结算根卡，主控必须在结束前完成 check，check 失败则明确报告失败或阻塞，不能宣称成功。
+
+**旧卡未启用结构化协议时才使用下面的兼容回填：**
+
 \`\`\`
 task_board_manage({
   action: 'record-external-outcome',
@@ -211,6 +243,8 @@ P2/P3（子卡 prompt 带「轻量审核」段）时另含审核问题清单：�
 测试失败**或**审核「需修改」时都退回 developer，并说明是断言不符还是环境问题。
 
 ## 收尾
+
+新协议阶段回填一律使用 devflow_result(record)，整体成功先 devflow_result(check)。结构化 verdict/review/decision 是判定依据，summary 只供人阅读。开发返工后所有验证都必须重新执行并记录 round:2，不得拿旧的“通过”文字顶替。
 
 **当前会话入口还必须回填根卡**：先确认所有实际阶段已回填，未执行阶段明确标记跳过并关闭，再用 task_board_manage({ action: 'record-external-outcome', taskId: '<rootTaskId>', result, initiatedBy: '<当前会话 ID>', summary }) 记录整体结论，释放防重复执行拦截。P4 必须审核与测试均通过；P2/P3 必须测试与轻量审核均通过；纯分析或无需改动按实际结论收尾。取消或无法继续时先停止子 agent，实际失败阶段及根卡记 failed 并说明原因，未派发阶段标记跳过并关闭。不要给执行中的其他 Agent 调用 settle，也不要把取消伪装为成功。看板入口的根卡由宿主结算，不额外回填根卡。
 
@@ -405,6 +439,8 @@ export function apply(ctx, config = {}) {
   ctx.tools.guard?.(sessionOutcomeGuard)
 
   const getRoot = createRootResolver(ctx)
+  const getBoard = boardResolver(ctx)
+  ctx.tools.guard?.(createStructuredOutcomeGuard({ getBoard, getRoot }))
   const teamAuth = createCommandAuth('/devflow-team', (args, parsed) => ({
     ...args,
     requirement: parsed.requirement,
@@ -413,8 +449,9 @@ export function apply(ctx, config = {}) {
   }))
 
   ctx.tools.register(createImpactTool({ config: cfg, getRoot }))
+  ctx.tools.register(createTeamResultTool({ getBoard, getRoot }), { when: hideInRolePresets(ctx) })
   ctx.tools.register(teamAuth.protect(createTeamEntryTool({
-    getBoard: boardResolver(ctx),
+    getBoard,
     getDelegation: exec => ctx.tools.get?.('devflow_subagent', exec.agent),
     getPresets: () => {
       try {

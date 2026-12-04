@@ -137,7 +137,7 @@ test('review skill 的 whenToUse 限定为「确实改过代码」，纯分析�
   assert.match(review.content, /有没有落盘的文件修改/)
 })
 
-test('index 注册 /devflow-review 与 /devflow_commit，并注册三个工具', () => {
+test('index 注册 /devflow-review 与 /devflow_commit，并注册四个工具', () => {
   const tools = []
   const commands = []
   const skills = []
@@ -152,6 +152,7 @@ test('index 注册 /devflow-review 与 /devflow_commit，并注册三个工具',
   assert.ok(tools.some(entry => entry.tool.name === 'impact_analyze'))
   assert.ok(tools.some(entry => entry.tool.name === 'devflow_commit'))
   assert.ok(tools.some(entry => entry.tool.name === 'devflow_team'))
+  assert.ok(tools.some(entry => entry.tool.name === 'devflow_result'))
   assert.equal(commands.length, 4)
   assert.ok(commands.some(command => command.name === 'devflow-commit'))
   assert.ok(commands.some(command => command.name === 'devflow-review'))
@@ -367,7 +368,7 @@ test('关闭独立提交插件不影响 impact/team，也不残留提交注册',
   const { context, tools, commands, skills, sections } = registrationContext()
   applyMain(context)
   applyCommit(context, { enabled: false })
-  assert.deepEqual([...tools.keys()].sort(), ['devflow_team', 'impact_analyze'])
+  assert.deepEqual([...tools.keys()].sort(), ['devflow_result', 'devflow_team', 'impact_analyze'])
   assert.deepEqual([...commands.keys()].sort(), ['devflow-review', 'devflow-team'])
   assert.equal(skills.has('devflow-commit'), false)
   assert.equal(sections.has('devflow-commit'), false)

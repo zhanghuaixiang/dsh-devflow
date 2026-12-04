@@ -182,13 +182,35 @@ devflow_team({ commandToken, requirement: '<需求原文>', pipeline: 'P2', titl
 1. 在看板建一张**根卡**（标题取需求第一行，可用 `title` 覆盖）；
 2. 建**该档位的子卡**，`parentId` 指向根卡，每张卡的 `mode` 就是该阶段要用的 agent preset；
 3. **当前会话接管根卡**，卡片只作记录，不调用看板 `run`，不启动新的根任务主控会话；
-4. 当前会话加载 `devflow-team-dispatch`，读子卡并用 `devflow_subagent` 按角色派发，每阶段结束用 `record-external-outcome` 回填子卡，收尾时也回填根卡。
+4. 当前会话加载 `devflow-team-dispatch`，读子卡并用 `devflow_subagent` 按角色派发，新任务每阶段用 `devflow_result(record)` 校验并回填；收尾先检查整体结果，再用 `record-external-outcome` 回填根卡。
 
 需求讨论、Agent 进度与结果留在当前会话，子 Agent 仍使用独立角色上下文。看板保留根卡与阶段子卡的状态和结论。当前会话协作期间，根卡及子卡的运行请求会被拦截，避免另开主控或重复执行阶段。
 
 `start: false` 只建卡、不派发，方便你先改 prompt 再手动运行根卡。看板手动运行仍会启动独立的 `liangshen` 主控会话，使用原来的 `subagent` 流程。
 
 `devflow_subagent` 复用宿主原生派发与子会话展示，仅对已通过 `/devflow-team` 授权并接管任务的当前 Agent 开放，必须指定本档位的 `agent_preset`。它不覆盖标准预设的工具配置。不要用继承当前预设的普通 `subagent` 或 `subagent_fork` 代替角色派发。
+
+### 结构化交接与判定
+
+新团队根卡带 `integrations.devflow-results.schemaVersion: 1`。当前会话及看板手动入口使用同一套结果协议：
+
+```text
+devflow_result({ action: 'snapshot', rootTaskId })
+devflow_result({ action: 'record', rootTaskId, taskId, result })
+devflow_result({ action: 'check', rootTaskId })
+```
+
+`snapshot` 返回宿主计算的 `codeVersion`、工作区变更文件及本次执行的阶段结果。主控把上游结果原样传给下游，不再只靠“通过 / 需修改”的文字摘要猜测。开发完成改动后获取实际版本；审核和测试在派发时固定使用该版本，不能事后换指纹冒充验证。
+
+`result` 必须包含 `round / codeVersion / verdict / review / decision / summary / files / pending / tests / issues`。`round` 仅为 1 或 2；`verdict` 为 passed/failed/blocked；`review` 为 passed/changes_requested/not_applicable；分析 `decision` 为 change_required/no_changes，其余 not_applicable。`tests` 每项记录真实 `command / exitCode / summary`，未知退出码填 null；`issues` 每项记录 `path / line / severity / message`，严重度为 blocking/important/suggestion。所有路径为工作区相对路径，待决策和未完成项保留在 pending。
+
+`record` 校验字段与角色职责，通过后写真实阶段执行记录，并把完整数据存入阶段卡 `integrations.devflow-results`，绑定执行记录 ID。存在阻断问题、审核要求修改、未完成项或非零/未知退出码时不能记 passed；测试角色必须有实际测试命令。工具不执行这些命令，也不把模型自报的退出码当作宿主采集证据，主控仍须核对原始测试输出。
+
+`check` 检查本次执行的完整结果、最新开发轮次与当前代码指纹。返工后即使代码内容未变，也必须重新记录 round:2 的审核/测试。只有分析明确 no_changes 且其他阶段标记跳过时，才允许无需开发验证而成功收尾。
+
+指纹覆盖 Git HEAD、已暂存/未暂存差异及未跟踪文件内容（不含 Git 忽略文件）。目前要求工作区有 Git HEAD；超出读取限额或 Git 不可用时拒绝成功判定，不静默降级。父仓库出现脏子模块时拒绝计算，请在子模块工作区执行协作。它是结果一致性检查，不是工作区沙箱、自动恢复或完整的测试证据采集。
+
+当前会话根卡的显式成功回填有执行层护栏；看板根卡的自动结算仍由宿主负责，因此看板主控必须在结束前调用 check 并如实报告失败，不能把这个版本描述成已接管宿主所有自动结算路径。未启用协议的历史卡保留旧摘要流程；尚未执行的卡续建或升档时启用新协议。
 
 ### 省 token 的约束
 
