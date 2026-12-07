@@ -361,6 +361,49 @@ function mountDelegation(ctx) {
   }
 }
 
+/**
+ * Adapt an asynchronous guard to the `tools/pre-execute` waterfall.
+ *
+ * `ctx.tools.guard()` is synchronous by contract: `ToolGuard` is declared as
+ * `(execution) => string | ToolGuardDenial | undefined`, and `checkGuards()`
+ * tests `denial !== undefined` then destructures `{ reason, info }` from it.
+ * An `async` guard therefore never "returns undefined" — it returns a Promise,
+ * which is always `!== undefined`, so EVERY tool call resolves to a denial whose
+ * `reason` is `undefined`. That surfaced as
+ * `Error: tool result must be losslessly JSON-serializable`, because the denial
+ * payload carried `error: { message: undefined }` and `snapshotJsonValue`
+ * rejects `undefined`. It broke every tool in the process, not just this
+ * plugin's, which is why it has to be routed here instead.
+ *
+ * A decision that must await something belongs in this waterfall: return
+ * `next()` to pass, or `{ kind: 'deny', reason }` with a plain string reason.
+ * Fail-open on anything else (throw, non-string reason, malformed denial) so a
+ * diagnostic guard can never take down tool dispatch again.
+ *
+ * @param guard - async or sync guard returning `string | { reason } | undefined`.
+ * @returns waterfall listener for `tools/pre-execute`.
+ */
+export function asPreExecuteGuard(guard) {
+  return async (exec, next) => {
+    if (!exec || typeof exec !== 'object') return next()
+    let denial
+    try {
+      denial = await guard(exec)
+    } catch {
+      return next()
+    }
+    if (denial === undefined || denial === null || denial === false) return next()
+    const reason = typeof denial === 'string' ? denial : denial?.reason
+    if (typeof reason !== 'string' || reason.length === 0) return next()
+    // `info` ends up verbatim in the denial payload, which is snapshot-validated
+    // as lossless JSON before it reaches the model. Only forward a plain object.
+    const info = typeof denial === 'object' ? denial.info : undefined
+    const plain = info !== null && typeof info === 'object'
+      && (Object.getPrototypeOf(info) === Object.prototype || Object.getPrototypeOf(info) === null)
+    return plain ? { kind: 'deny', reason, info } : { kind: 'deny', reason }
+  }
+}
+
 export function apply(ctx, config = {}) {
   const cfg = resolveConfig(config)
   if (!cfg.enabled) return
@@ -371,12 +414,17 @@ export function apply(ctx, config = {}) {
   registerPresets(ctx)
   mountDelegation(ctx)
 
+  // Only the synchronous guard may use `ctx.tools.guard()`. The other two await
+  // the board and the git fingerprint, so they belong in the waterfall — see
+  // `asPreExecuteGuard` for what registering them as guards did to every tool.
+  // `on` is optional-chained for symmetry with `tools.guard`: a real plugin
+  // scope always has it, but minimal contexts (tests) may expose only `tools`.
   ctx.tools.guard?.(sessionOutcomeGuard)
 
   const getRoot = createRootResolver(ctx)
   const getBoard = boardResolver(ctx)
-  ctx.tools.guard?.(createStructuredOutcomeGuard({ getBoard, getRoot }))
-  ctx.tools.guard?.(createCheckpointDelegationGuard(getBoard))
+  ctx.on?.('tools/pre-execute', asPreExecuteGuard(createStructuredOutcomeGuard({ getBoard, getRoot })))
+  ctx.on?.('tools/pre-execute', asPreExecuteGuard(createCheckpointDelegationGuard(getBoard)))
   const teamAuth = createCommandAuth('/devflow-team', (args, parsed) => ({
     ...args,
     requirement: parsed.requirement,

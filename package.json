@@ -26,7 +26,7 @@
     "docs"
   ],
   "scripts": {
-    "test": "node --test test/analyze.test.js test/vue2.test.js test/git.test.js test/report.test.js test/commit.test.js test/commit-tool.test.js test/commit-command.test.js test/presets.test.js test/team.test.js test/board-entry.test.js test/team-session.test.js test/team-result.test.js test/team-resume.test.js test/unknown-tool-guard.test.js",
+    "test": "node --test test/analyze.test.js test/vue2.test.js test/git.test.js test/report.test.js test/commit.test.js test/commit-tool.test.js test/commit-command.test.js test/presets.test.js test/team.test.js test/board-entry.test.js test/team-session.test.js test/team-result.test.js test/team-resume.test.js test/unknown-tool-guard.test.js test/team-plugin-guards.test.js",
     "cli": "node src/cli.js"
   },
   "peerDependencies": {
