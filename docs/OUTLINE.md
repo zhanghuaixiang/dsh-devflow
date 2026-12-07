@@ -2,7 +2,7 @@
 
 - **版本**：v1.2（DevFlow 更名 · 单分析工具 + 提交工具）
 - **日期**：2026-11-18
-- **包名**：`@local/dsh-devflow`；插件 id `devflow`；分析工具 `impact_analyze`，提交工具 `devflow_commit`；命令 `/devflow-review`、`/devflow_commit`
+- **包名**：`@local/dsh-devflow`；插件 id `devflow`；分析工具 `impact_analyze`，提交工具 `devflow_commit`；命令 `/devflow-review`、`/devflow-commit`
 - **依据**：[DESIGN-v1.0.md](DESIGN-v1.0.md)；已定路线 **A1（保留 JS + 正则，局部增强）**、**C（保留 JS，按职责重组目录）**
 - **技术范围**：Vue 3（Vite + Vue Router + Pinia）**与 Vue 2（webpack + Vue Router 3 + Vuex）**，JS/TS、SCSS；Java 仅预留接口
 - **提交能力**：`devflow_commit` 自动总结 + 规范提交信息 + fetch/rebase（可选 push）；冲突保留 rebase 现场并列出文件，由 Agent 解决
@@ -307,13 +307,13 @@ DevFlow：风险 中｜变更 3 个文件｜影响 7 处｜测试点 4 条
 
 命令把“调用 `impact_analyze` 分析当前 Git 变更并汇报影响范围、测试点”的提示注入会话，不直接产出报告文件。
 
-**`/devflow_commit`**
+**`/devflow-commit`**
 
 ```text
-/devflow_commit 需求开发BASE3.2.1
-/devflow_commit 需求变更 BASE3.1.1
-/devflow_commit feature BASE3.2.1
-/devflow_commit feature BASE3.2.1 新增分页
+/devflow-commit 需求开发BASE3.2.1
+/devflow-commit 需求变更 BASE3.1.1
+/devflow-commit feature BASE3.2.1
+/devflow-commit feature BASE3.2.1 新增分页
 ```
 
 解析规则：

@@ -17,13 +17,13 @@ DSH 插件：调用一次 `impact_analyze`，直接返回**改动影响范围 + 
 /devflow-review
 /devflow-team 加登录页
 /devflow-team P2 加登录页
-/devflow_commit 需求开发BASE3.2.1
-/devflow_commit 需求变更 BASE3.1.1
-/devflow_commit feature BASE3.2.1
-/devflow_commit feature BASE3.2.1 新增分页
+/devflow-commit 需求开发BASE3.2.1
+/devflow-commit 需求变更 BASE3.1.1
+/devflow-commit feature BASE3.2.1
+/devflow-commit feature BASE3.2.1 新增分页
 ```
 
-`/devflow-review` 让 Agent 分析当前 Git 变更的影响范围与测试点；`/devflow-team` 显式发起多 agent 协作（可带 P0–P4 档位，省略时 Agent 先判档），把「判档 → 调用 `devflow_team`」的提示注入当前会话；`/devflow_commit` 解析提交类型与需求编号，把“总结变更 → 调用 `devflow_commit`”的提示注入当前会话。Agent 先总结改动要点，再调用工具；**仍然会弹出【是】【否】确认**，选【是】才提交。
+`/devflow-review` 让 Agent 分析当前 Git 变更的影响范围与测试点；`/devflow-team` 显式发起多 agent 协作（可带 P0–P4 档位，省略时 Agent 先判档），把「判档 → 调用 `devflow_team`」的提示注入当前会话；`/devflow-commit` 解析提交类型与需求编号，把“总结变更 → 调用 `devflow_commit`”的提示注入当前会话。Agent 先总结改动要点，再调用工具；**仍然会弹出【是】【否】确认**，选【是】才提交。
 
 不发送 `/devflow-team` 时，直接给需求 Agent 会在**本会话直接完成**，不会自动建卡——多 agent 协作每多一段就多一次冷启动会话，耗时与开销都会翻倍，所以只在显式要求时才走。
 
@@ -34,7 +34,7 @@ DSH 插件：调用一次 `impact_analyze`，直接返回**改动影响范围 + 
 | 开关（id） | 能力 | 关掉后 |
 | --- | --- | --- |
 | 影响分析（`devflow`） | `impact_analyze` 工具、`/devflow-review` 命令、系统提示与 `devflow-review` skill | 不再分析影响面与测试点 |
-| 代码提交（`devflow-commit`） | `devflow_commit` 工具、`/devflow_commit` / `/devflow-commit` 命令、提示与 skill | 不能提交；影响分析与多 agent 协作不受影响 |
+| 代码提交（`devflow-commit`） | `devflow_commit` 工具、`/devflow-commit` 命令、提示与 skill | 不能提交；影响分析与多 agent 协作不受影响 |
 | 多 agent 协作（`devflow-team`） | `devflow_team` / `devflow_result` 工具、`/devflow-team` 命令、派发工具（`devflow_subagent`）与 5 个角色预设 | `/devflow-team` 不可用；影响分析与提交不受影响 |
 
 多 agent 协作是一个**单行插件开关**（`@local/dsh-devflow/team`）：这一行同时挂载团队工具、当前会话派发工具（`devflow_subagent`）与 5 个角色预设（定义在 `src/presets.js`，由 `team-plugin.js` 经 `ctx.agentPresets.register()` 程序化注册）。这些角色是同一条流水线的内部组成，任缺一个都会在建队前被 fail-closed 拒绝（`role-preset-missing`），所以不单独提供开关——关错一个只会把整条 `/devflow-team` 打死。
@@ -137,7 +137,7 @@ DevFlow：风险 中｜变更 3 个文件｜影响 7 处｜测试点 4 条
 
 独立提交插件也接受 `config.enabled: false`；分析参数（ignore、limits、cache 等）需在该行单独配置，不再继承主插件配置。更新已安装的 bundle 后重新加载 Host，使新增插件行生效。
 
-只有用户显式发送 `/devflow_commit` 或 `/devflow-commit` 斜杠指令取得一次性授权后，Agent 才能调用 `devflow_commit`。普通聊天提及“提交”、自然语言要求提交但没有指令、引用或讨论指令，都不会触发工具、预演或确认：
+只有用户显式发送 `/devflow-commit` 斜杠指令取得一次性授权后，Agent 才能调用 `devflow_commit`。普通聊天提及“提交”、自然语言要求提交但没有指令、引用或讨论指令，都不会触发工具、预演或确认：
 
 ```text
 devflow_commit({ commandToken, type: 'feature' | 'change' | 'bugfix', id: '10086', summary?, paths?, pull?, push?, dryRun? })

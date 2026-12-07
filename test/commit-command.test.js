@@ -140,7 +140,7 @@ test('review skill 的 whenToUse 限定为「确实改过代码」，纯分析�
   assert.match(review.content, /有没有落盘的文件修改/)
 })
 
-test('index 注册 /devflow-review 与 /devflow_commit，并注册四个工具', () => {
+test('注册唯一的 /devflow-commit 指令并注册四个工具', () => {
   const tools = []
   const commands = []
   const skills = []
@@ -156,11 +156,14 @@ test('index 注册 /devflow-review 与 /devflow_commit，并注册四个工具',
   assert.ok(tools.some(entry => entry.tool.name === 'devflow_commit'))
   assert.ok(tools.some(entry => entry.tool.name === 'devflow_team'))
   assert.ok(tools.some(entry => entry.tool.name === 'devflow_result'))
-  assert.equal(commands.length, 4)
-  assert.ok(commands.some(command => command.name === 'devflow-commit'))
+  assert.equal(commands.length, 3)
+  assert.deepEqual(
+    commands.map(command => command.name).sort(),
+    ['devflow-commit', 'devflow-review', 'devflow-team'],
+  )
   assert.ok(commands.some(command => command.name === 'devflow-review'))
   assert.ok(commands.some(command => command.name === 'devflow-team'))
-  const commit = commands.find(command => command.name === 'devflow_commit')
+  const commit = commands.find(command => command.name === 'devflow-commit')
   assert.ok(commit)
   assert.match(commit.input.hint, /需求开发/)
   // 批次 3（B9）：团队手册拆成判档（devflow-team）与派发（devflow-team-dispatch）两个 skill
@@ -384,7 +387,7 @@ test('主插件关闭时提交插件仍能独立注册且保留角色门控', ()
   applyMain(context, { enabled: false })
   applyCommit(context)
   assert.deepEqual([...tools.keys()], ['devflow_commit'])
-  assert.deepEqual([...commands.keys()], ['devflow_commit', 'devflow-commit'])
+  assert.deepEqual([...commands.keys()], ['devflow-commit'])
   assert.deepEqual([...skills.keys()], ['devflow-commit'])
   assert.deepEqual([...sections.keys()], ['devflow-commit'])
   assert.match(sections.get('devflow-commit').text(), /只有用户显式发送斜杠指令/)
@@ -414,8 +417,8 @@ test('提交入口提示统一限定为显式斜杠指令，不接受自然语�
   ]
   for (const text of texts) {
     assert.match(text, /显式发送.*斜杠指令|显式发送斜杠指令/)
-    assert.match(text, /\/devflow_commit/)
     assert.match(text, /\/devflow-commit/)
+    assert.doesNotMatch(text, /\/devflow_commit/)
     assert.match(text, /普通聊天提及“提交”/)
     assert.match(text, /自然语言要求提交但没有/)
     assert.doesNotMatch(text, /用户明确要求提交时|用户明确说“提交”|用户明确要求"提交"/)
@@ -431,22 +434,20 @@ test('普通聊天提及提交或自然语言请求没有指令时不注入提�
   }
 })
 
-test('显式下划线与连字符指令注入提示并保留确认及回退流程', async () => {
-  for (const prefix of ['/devflow_commit', '/devflow-commit']) {
-    const messages = []
-    const result = await createCommitCommandHandler()({
-      rawInput: `${prefix} feature BASE3.2.1 新增分页`,
-      agent: { steer: message => messages.push(message) },
-    })
-    assert.equal(result.kind, 'success')
-    assert.equal(messages.length, 1)
-    const text = messages[0].content[0].text
-    assert.match(text, /显式斜杠指令/)
-    assert.match(text, /不要传 confirmed:true/)
-    assert.match(text, /needsConfirmation/)
-    assert.match(text, /无法弹窗，本次不提交/)
-    assert.match(text, /选择【否】则结束本次提交/)
-  }
+test('唯一公开的 /devflow-commit 指令注入提示并保留确认及回退流程', async () => {
+  const messages = []
+  const result = await createCommitCommandHandler()({
+    rawInput: '/devflow-commit feature BASE3.2.1 新增分页',
+    agent: { steer: message => messages.push(message) },
+  })
+  assert.equal(result.kind, 'success')
+  assert.equal(messages.length, 1)
+  const text = messages[0].content[0].text
+  assert.match(text, /显式斜杠指令/)
+  assert.match(text, /不要传 confirmed:true/)
+  assert.match(text, /needsConfirmation/)
+  assert.match(text, /无法弹窗，本次不提交/)
+  assert.match(text, /选择【否】则结束本次提交/)
 })
 
 test('宿主命令授权只对同一 Agent 生效，消费后拒绝重放', async () => {

@@ -81,7 +81,7 @@ impact_analyze 一次调用返回：
 5. 若用户要求补充测试场景，基于已有证据扩写，不要编造文件或行号。
 6. 明确说明：这是静态召回，不是"已证明安全"；不确定项要如实保留。
 
-提交功能由独立的 devflow-commit 插件提供；只有该插件已启用且用户显式发送斜杠指令 \`/devflow_commit\` 或 \`/devflow-commit\` 发起提交后，才使用 devflow_commit。需要一次性授权及工具弹窗确认；不得代传确认。普通聊天提及“提交”、自然语言要求提交但没有该指令、引用或讨论指令，都不得自动调用、预演或弹出确认。`
+提交功能由独立的 devflow-commit 插件提供；只有该插件已启用且用户显式发送斜杠指令 \`/devflow-commit\` 发起提交后，才使用 devflow_commit。需要一次性授权及工具弹窗确认；不得代传确认。普通聊天提及“提交”、自然语言要求提交但没有该指令、引用或讨论指令，都不得自动调用、预演或弹出确认。`
 
 export function apply(ctx, config = {}) {
   const cfg = resolveConfig(config)

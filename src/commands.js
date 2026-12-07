@@ -2,7 +2,7 @@ import { COMMIT_ID_PATTERN, COMMIT_TYPE_ALIASES, normalizeCommitType } from './c
 
 const TYPE_LABELS = { feature: '需求开发', change: '需求修改', bugfix: '缺陷修复' }
 
-const USAGE = '用法：/devflow_commit 需求开发BASE3.2.1、/devflow_commit 需求变更 BASE3.1.1 或 /devflow_commit feature BASE3.2.1 [摘要]'
+const USAGE = '用法：/devflow-commit 需求开发BASE3.2.1、/devflow-commit 需求变更 BASE3.1.1 或 /devflow-commit feature BASE3.2.1 [摘要]'
 
 const TYPE_PATTERN = Object.keys(COMMIT_TYPE_ALIASES)
   .sort((a, b) => b.length - a.length)
@@ -10,7 +10,7 @@ const TYPE_PATTERN = Object.keys(COMMIT_TYPE_ALIASES)
   .join('|')
 const TYPE_RE = new RegExp(`^(${TYPE_PATTERN})\\s*[:：]?\\s*(.*)$`, 'i')
 
-/** Parse `/devflow_commit <type> <id> [summary hint]`. */
+/** Parse `/devflow-commit <type> <id> [summary hint]`. */
 export function parseCommitInvocation(raw) {
   let input = String(raw ?? '').trim()
   input = input.replace(/^\/?devflow[_-]commit\b/i, '').trim()
@@ -40,7 +40,7 @@ export function createCommitCommandHandler(auth) {
     const { type, id, summaryHint } = parsed
     const token = auth?.issue(invocation.agent, { type, id })
     const prompt = [
-      '用户通过显式斜杠指令 /devflow_commit（兼容 /devflow-commit）发起提交；仅本次指令及其确认流程授权调用工具，不要因后续普通聊天提及“提交”自动再次发起。',
+      '用户通过显式斜杠指令 /devflow-commit 发起提交；仅本次指令及其确认流程授权调用工具，不要因后续普通聊天提及“提交”自动再次发起。',
       `- 类型：${type}（${TYPE_LABELS[type]}）`,
       `- 需求编号：${id}`,
       summaryHint ? `- 用户摘要提示：${summaryHint}` : '- 用户摘要提示：未提供',
