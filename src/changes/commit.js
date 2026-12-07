@@ -264,6 +264,11 @@ export async function commitChanges({
   const shortSha = (await runGit(['rev-parse', '--short', 'HEAD'])).stdout.trim()
   const commitInfo = { message, shortSha, branch: branchResult.stdout.trim(), changed: stagedFiles }
 
+  // `pushResult` stays `undefined` when no push was attempted. It must NOT be
+  // written as a key in that case: the tool result is snapshot-validated as
+  // lossless JSON by the Host before it reaches the model, and an `undefined`
+  // value makes the whole result rejected with
+  // `tool "devflow_commit" returned invalid output: value is not lossless JSON`.
   let pushResult
   if (push) {
     const pushed = await runGit(['push'])
@@ -280,7 +285,7 @@ export async function commitChanges({
     commit: commitInfo,
     branch: branchResult.stdout.trim(),
     pull: pullResult,
-    push: pushResult,
+    ...(pushResult ? { push: pushResult } : {}),
     ...(pushResult && !pushResult.ok ? { error: pushResult.error } : {}),
   }
 }

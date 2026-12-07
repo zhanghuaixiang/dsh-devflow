@@ -124,3 +124,110 @@ test('没有可提交变更时先报错，不弹确认', async () => {
   )
   assert.equal(asked, false)
 })
+
+/**
+ * Walk a tool result the way the Host's `snapshotJsonValue` does and report the
+ * first path that makes it non-lossless.
+ *
+ * The Host snapshots every tool result as lossless JSON before the model sees
+ * it. A single `undefined` value — even inside an otherwise valid object —
+ * rejects the ENTIRE result with
+ * `tool "<name>" returned invalid output: value is not lossless JSON`.
+ * `JSON.stringify` is not sufficient to detect this: it silently drops
+ * `undefined` keys, so the payload looks fine while the real snapshot fails.
+ */
+function findLossyPath(value, path = 'value') {
+  if (value === undefined) return path
+  if (value === null) return null
+  const type = typeof value
+  if (type === 'boolean' || type === 'string') return null
+  if (type === 'number') return Number.isFinite(value) && !Object.is(value, -0) ? null : path
+  if (type !== 'object') return path
+  const proto = Object.getPrototypeOf(value)
+  if (Array.isArray(value)) {
+    if (proto !== Array.prototype) return path
+    for (let i = 0; i < value.length; i++) {
+      const bad = findLossyPath(value[i], `${path}[${i}]`)
+      if (bad) return bad
+    }
+    return null
+  }
+  if (proto !== Object.prototype && proto !== null) return path
+  for (const key of Object.keys(value)) {
+    const bad = findLossyPath(value[key], `${path}.${key}`)
+    if (bad) return bad
+  }
+  return null
+}
+
+function assertLosslessResult(value, label) {
+  const bad = findLossyPath(value)
+  assert.equal(bad, null, `${label}: 工具返回值在 ${bad} 处不可无损序列化，宿主会整体拒收该结果`)
+  // Round-trip as a second, independent check.
+  assert.deepEqual(JSON.parse(JSON.stringify(value)), value, `${label}: JSON 往返不一致`)
+}
+
+/**
+ * Regression guard for `tool "devflow_commit" returned invalid output: value is
+ * not lossless JSON`.
+ *
+ * `commitChanges()` declared `let pushResult` and always wrote the `push` key
+ * into its success return. With the default `push: false` the key held
+ * `undefined`, so the Host rejected the result as non-lossless JSON — the commit
+ * itself succeeded on disk, which made it look like a cosmetic reporting bug
+ * rather than a broken tool contract.
+ */
+test('返回值无损：成功后未推送时不得出现 push: undefined', async () => {
+  const git = fakeGit()
+  const tool = createCommitTool({
+    getRoot: () => root,
+    config,
+    gitRunner: git.run,
+    askUser: async () => ({ answers: [{ id: 'confirm-commit', selected: ['是'] }] }),
+  })
+  const value = await tool.execute({ type: 'feature', id: '10086', paths: ['src/components/Button.vue'] }, {})
+  assert.equal(value.ok, true)
+  assert.ok(Object.prototype.hasOwnProperty.call(value, 'version'))
+  // The exact shape that used to leak: a present key holding `undefined`.
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(value, 'push'),
+    false,
+    '未执行 push 时不能写出 push 键（其值为 undefined，宿主会整体拒收结果）',
+  )
+  assertLosslessResult(value, '提交成功（未推送）')
+})
+
+test('返回值无损：push 开启并成功时保留 push 对象', async () => {
+  const git = fakeGit()
+  const tool = createCommitTool({
+    getRoot: () => root,
+    config,
+    gitRunner: git.run,
+    askUser: async () => ({ answers: [{ id: 'confirm-commit', selected: ['是'] }] }),
+  })
+  const value = await tool.execute({ type: 'feature', id: '10087', push: true, paths: ['src/components/Button.vue'] }, {})
+  assert.deepEqual(value.push, { ok: true })
+  assertLosslessResult(value, '提交成功并推送')
+})
+
+test('返回值无损：dryRun、needsConfirmation、cancelled 三种分支', async () => {
+  const dryGit = fakeGit()
+  const dryTool = createCommitTool({ getRoot: () => root, config, gitRunner: dryGit.run })
+  const dry = await dryTool.execute({ type: 'change', id: '2', dryRun: true, paths: ['src/components/Button.vue'] }, {})
+  assertLosslessResult(dry, 'dryRun')
+
+  const noAskTool = createCommitTool({ getRoot: () => root, config, gitRunner: fakeGit().run })
+  const needsConfirm = await noAskTool.execute({ type: 'bugfix', id: '3', paths: ['src/components/Button.vue'] }, {})
+  assert.equal(needsConfirm.needsConfirmation, true)
+  assertLosslessResult(needsConfirm, 'needsConfirmation')
+
+  const cancelTool = createCommitTool({
+    getRoot: () => root,
+    config,
+    gitRunner: fakeGit().run,
+    askUser: async () => ({ answers: [{ id: 'confirm-commit', selected: ['否'] }] }),
+  })
+  const cancelled = await cancelTool.execute({ type: 'bugfix', id: '4', paths: ['src/components/Button.vue'] }, {})
+  assert.equal(cancelled.cancelled, true)
+  assertLosslessResult(cancelled, 'cancelled')
+})
