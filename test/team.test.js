@@ -608,9 +608,9 @@ test('中断止损与回填核对规则住在 liangshen persona，不重复进 r
   const prompt = rootCreate.action.input.prompt
   // 单一来源（批次 3 的 B7）：这些规则迁移进 persona，rootPrompt 不再全文复制
   assert.ok(!prompt.includes('1.5 倍'), 'rootPrompt 不应重复 persona 的止损规则')
-  const yaml = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
-  const persona = yaml.split('- id: preset-liangshen')[1] ?? ''
-  assert.ok(persona, 'cordis.patch.yml 应含 preset-liangshen 段')
+  const presets = readFileSync(new URL('../src/presets.js', import.meta.url), 'utf8')
+  const persona = presets.split('id: "liangshen"')[1]?.split('id: "devflow-analyst"')[0] ?? ''
+  assert.ok(persona, 'src/presets.js 应含 liangshen 段')
   assert.match(persona, /1\.5 倍/, 'persona 应写明 interrupt 只允许超预算 1.5 倍使用')
   assert.match(persona, /轮次：/, 'persona 应写明回填 summary 带轮次字段')
   assert.match(persona, /git status/, 'persona 应写明开发卡回填前核对工作区变更')

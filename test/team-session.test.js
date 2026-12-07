@@ -242,10 +242,13 @@ test('无需改动时明确跳过的阶段可以收尾，但裸 move-done 不算
   assert.equal(sessionOutcomeGuard(exec), undefined)
 })
 
-test('原生派发适配作为独立 Host 入口导出，不覆盖普通会话工具配置', () => {
+test('原生派发适配挂载自团队插件行，且不覆盖普通会话工具配置', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  const team = readFileSync(new URL('../team-plugin.js', import.meta.url), 'utf8')
   assert.equal(pkg.exports['./delegation'], './src/team-delegation.js')
-  assert.match(patch, /name: '@local\/dsh-devflow\/delegation'/)
+  // 派发行不再是独立的 Loader 行（那会多出一个设置开关），改由团队插件行承载
+  assert.match(team, /team-delegation\.js/, '团队插件行应承载派发适配')
+  assert.doesNotMatch(patch, /name: '@local\/dsh-devflow\/delegation'/)
   assert.doesNotMatch(patch, /id: preset-standard/)
 })

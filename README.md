@@ -27,6 +27,18 @@ DSH 插件：调用一次 `impact_analyze`，直接返回**改动影响范围 + 
 
 不发送 `/devflow-team` 时，直接给需求 Agent 会在**本会话直接完成**，不会自动建卡——多 agent 协作每多一段就多一次冷启动会话，耗时与开销都会翻倍，所以只在显式要求时才走。
 
+## 三条能力开关
+
+设置里只出现三个开关，分别对应三项能力，可各自独立启停：
+
+| 开关（id） | 能力 | 关掉后 |
+| --- | --- | --- |
+| 影响分析（`devflow`） | `impact_analyze` 工具、`/devflow-review` 命令、系统提示与 `devflow-review` skill | 不再分析影响面与测试点 |
+| 代码提交（`devflow-commit`） | `devflow_commit` 工具、`/devflow_commit` / `/devflow-commit` 命令、提示与 skill | 不能提交；影响分析与多 agent 协作不受影响 |
+| 多 agent 协作（`devflow-team`） | `devflow_team` / `devflow_result` 工具、`/devflow-team` 命令、派发工具（`devflow_subagent`）与 5 个角色预设 | `/devflow-team` 不可用；影响分析与提交不受影响 |
+
+多 agent 协作是一个**单行插件开关**（`@local/dsh-devflow/team`）：这一行同时挂载团队工具、当前会话派发工具（`devflow_subagent`）与 5 个角色预设（定义在 `src/presets.js`，由 `team-plugin.js` 经 `ctx.agentPresets.register()` 程序化注册）。这些角色是同一条流水线的内部组成，任缺一个都会在建队前被 fail-closed 拒绝（`role-preset-missing`），所以不单独提供开关——关错一个只会把整条 `/devflow-team` 打死。
+
 ## 工具参数
 
 安装：**Plugins** → 添加本地目录，或 `plugin_manager install_bundle`。
@@ -115,7 +127,7 @@ DevFlow：风险 中｜变更 3 个文件｜影响 7 处｜测试点 4 条
 ## 提交
 
 提交功能由独立的 **devflow-commit** 插件行提供（`@local/dsh-devflow/commit`），默认开启。
-在 **Plugins / 插件设置** 中可单独启用或禁用该行；关闭后不注册提交工具、命令、系统提示与 skill，`devflow` 的影响分析和团队协作不受影响。
+在 **Plugins / 插件设置** 中可单独启用或禁用该行；关闭后不注册提交工具、命令、系统提示与 skill，影响分析与多 agent 协作不受影响。
 主插件关闭时，提交插件仍可独立运行。也可在 profile patch 中按行覆盖（不要禁用整个 bundle）：
 
 ```yaml
@@ -147,7 +159,7 @@ devflow_commit({ commandToken, type: 'feature' | 'change' | 'bugfix', id: '10086
 
 ## 分档团队（P0–P4）
 
-插件额外注册 5 个 Agent 预设，把「需求分析 → 代码开发 → 代码审核 → 代码测试」拆成独立角色。
+「多 agent 协作」开关额外注册 5 个 Agent 预设，把「需求分析 → 代码开发 → 代码审核 → 代码测试」拆成独立角色；这些预设与该能力的团队工具行、派发行同属一个分组开关（见「三条能力开关」）。
 
 **不是每条需求都要四个角色。** 实测一次完整四段流程约 202 万未命中输入 + 790 万缓存读 + 23 万输出（154 步、5 个会话），折算约 374 万加权 token；单会话做同一件事约 110–150 万。钱几乎都花在「多开几个冷启动会话」上——每多一段就重付一次系统提示、工具清单和需求原文。
 

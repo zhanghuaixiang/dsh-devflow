@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DevFlow 多 Agent 协作",
+    "description": "显式发起多 Agent 协作：发送 /devflow-team [P0-P4] <需求原文> 后在看板建卡并派发需求分析/代码开发/代码审核/代码测试角色子 Agent。关闭后 /devflow-team 不可用，影响分析与规范提交不受影响。"
+  }
+}

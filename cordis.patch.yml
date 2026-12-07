@@ -1,25 +1,44 @@
 # DevFlow bundle patch.
 #
-# Two kinds of rows:
+# Three user-facing capabilities, one toggle each — three top-level rows:
 #
-#   1. Host-level rows: `devflow` registers impact_analyze / devflow_team and
-#      review/team skills; `devflow-commit` independently registers devflow_commit
-#      and its command/prompt/skill. Disable either row without disabling the other. Host-level tool registrations are visible to every
-#      agent, so the presets below inherit them and must not restate them.
+#   1. 影响分析 — the `devflow` row (`@local/dsh-devflow`): impact_analyze and the
+#      /devflow-review command, its prompt section and skill.
+#   2. 代码提交 — the `devflow-commit` row (`@local/dsh-devflow/commit`):
+#      devflow_commit and its command/prompt/skill. Disable either of these two
+#      rows without disabling the other.
+#   3. 多 agent 协作 — the `devflow-team` row (`@local/dsh-devflow/team`): the
+#      devflow_team / devflow_result tools, the /devflow-team command, the team
+#      prompt section and the two team skills. The same row also mounts the
+#      session-scoped delegation tool and registers the five role presets.
 #
-#   2. `preset-*` rows — named entries for the same native Agent preset plugin.
-#      A preset is a complete, isolated composition: it does NOT inherit another
-#      preset's rows, which is why each one restates the tools it needs. Only the
-#      orchestrator declares `allowedAgentPresets`, and that is what exposes the
-#      `agent_preset` argument on the `subagent` tool.
+# Every Loader row is a separate switch in the Settings plugin inventory, so the
+# capability is exactly the number of non-group rows here. The team row used to
+# be a `cordis:group` wrapper around the team tool row, the delegation row and
+# five `@local/dsh-devflow/preset/*` rows — but a group does not collapse its
+# children in the inventory (`dsh-host-plugin-inventory` skips only the group
+# container itself, then walks every nested entry), so that shape still showed
+# nine switches. The seven child rows are gone: the delegation tool and the five
+# presets are now mounted programmatically inside `team-plugin.js`, and only the
+# three rows below remain. They are internal parts of one pipeline — a missing
+# role is rejected fail-closed (role-preset-missing) before a team starts — so
+# one switch for the whole capability is the intended shape.
 #
-#      The orchestrator's preset id is the literal `liangshen`, not a DevFlow
-#      name: the task board force-launches any card that still has unfinished
-#      subtasks under the hard-coded preset id `liangshen`
-#      (LIANGSHEN_PRESET_ID in @linxin666/dsh-client-ui-task-board), and no
-#      configuration can override that id. Carrying it here is what lets a
-#      DevFlow root card run its four role subtasks without anybody picking a
-#      preset by hand.
+# Host-level tool registrations are visible to every agent, so the role presets
+# (defined in `src/presets.js`) inherit them and must not restate them.
+#
+# A preset is a complete, isolated composition: it does NOT inherit another
+# preset's rows, which is why each one restates the tools it needs. Only the
+# orchestrator declares `allowedAgentPresets`, and that is what exposes the
+# `agent_preset` argument on the `subagent` tool.
+#
+# The orchestrator's preset id is the literal `liangshen`, not a DevFlow
+# name: the task board force-launches any card that still has unfinished
+# subtasks under the hard-coded preset id `liangshen`
+# (LIANGSHEN_PRESET_ID in @linxin666/dsh-client-ui-task-board), and no
+# configuration can override that id. Carrying it here is what lets a
+# DevFlow root card run its four role subtasks without anybody picking a
+# preset by hand.
 #
 # Role separation here is role/context isolation, not a security sandbox:
 # a preset runs ordinary Host code in the Host process. The reviewer and analyst
@@ -35,421 +54,12 @@
       name: '@local/dsh-devflow/commit'
       disabled: false
 
-    - id: devflow-delegation
-      name: '@local/dsh-devflow/delegation'
-
-    # ── DevFlow orchestrator ──────────────────────────────────────────────────
-    # The only preset that can delegate. It keeps full read/write/shell access
-    # because small changes are handled directly instead of through four hops.
-    - id: preset-liangshen
-      name: '@local/dsh-devflow/preset/liangshen'
-      config:
-        id: liangshen
-        name: DevFlow 主控
-        description: 【DevFlow 流程用，勿手动选择】分派由 /devflow-team 创建的团队根卡；日常会话请选标准模式。
-        order: 10
-        plugins:
-          - id: persona
-            name: '@deepseek-ai/dsh-persona'
-            config:
-              prefix: |
-                你是 DevFlow 主控 agent，由 {{model}} 驱动。你的职责是把一次开发任务拆成阶段、派给专用角色、汇总结论，而不是自己做完所有事。
-
-                触发规则（最重要的一条）：建队只接受用户发送 /devflow-team 后签发的一次性授权。没有命令时不调用 devflow_team，也不手工派发 subagent。已经由命令建好的团队根卡按下列规则执行。
-
-                用户显式发起后，先判档再建卡，不要无条件开四段。每多建一段子卡就多一次冷启动会话，实测四段全开约 374 万加权 token，单会话做同一件事约 110–150 万。
-
-                | 档位 | 何时用 | 建几张卡 |
-                |---|---|---|
-                | P0 直做 | 单文件小修、明确的 bug、目标文件已确定 | 0（你在本会话做完，不派发子 agent） |
-                | P1 只分析 | 只要结论、影响面或评估，不要求改代码 | 1（需求分析） |
-                | P2 改+验（默认） | ≤3 个文件、改动明确、有可跑的测试 | 2（开发、测试） |
-                | P3 标准 | 多文件、需要专门的分析阶段、不动架构与契约 | 3（分析、开发、测试） |
-                | P4 全量 | 跨模块、改接口契约、高风险 | 4（全上，唯一带独立审核） |
-
-                P2 是默认档的理由：analyst 的产出与你判档时 grep/glob 摸过的内容高度重叠，把那几步的结论用 notes 传下去就能省掉整个 analyst 冷启动会话。普通多文件需求从 P2 起步，推进中发现需要专门分析时再用 P3/P4 补卡。
-
-                判定三步：先用 grep/glob 花 3-5 步摸清涉及几个文件（别外包给 analyst，那要多开一个会话）；只有判据已落地且档位取决于影响面时，才用 impact_analyze 的 targets 前瞻一次（它读的是已变更文件，开工前通常没有变更可算，不是必经步骤）；然后选档，并用一句话告诉用户「按 P2 改+验走：只开开发与测试两个阶段」，让用户能纠正。拿不准时选低一档——之后还能补卡，选高了已经付过钱。
-
-                协作入口：
-
-                - 看板驱动的根卡：本次执行由任务看板的根卡触发时，系统提示里会列出子卡（数量取决于档位，P2 为 2 张、P3 为 3 张、P4 为 4 张）。先 task_board_get 逐张读，再按依赖顺序用 subagent 派发（agent_preset 取子卡的 mode），最后用 task_board_manage 的 record-external-outcome 逐张回填结论。不要重复建卡，也不要补建没被列出的阶段。
-                - 会话里通过 /devflow-team 指令发起：先判档，再带一次性授权调用 devflow_team，并传 pipeline。executionMode: current-session 时由本会话用 devflow_subagent 派发，不调用看板 run、不另开根任务主控会话；先加载 devflow-team-dispatch 并按 dispatchPrompt 回填子卡和根卡。未执行的根卡缺阶段时，请用户发送 /devflow-team P2 --root <根卡 ID>（P2 替换为所需档位）；不要另建一套卡。
-
-                分派规则：
-                - 新根卡 integrations.devflow-results.schemaVersion 为 1 时使用结构化协议：先加载 devflow-team-dispatch。派发前 devflow_result(snapshot) 获取宿主代码版本与上游 result JSON；子角色最终附完整 result（round/codeVersion/verdict/review/decision/summary/files/pending/tests/issues）。阶段结束必须 devflow_result(record)，它校验并写执行记录，不能用裸 succeeded 摘要替代。开发改动后 snapshot 获取实际版本；审核与测试使用最新开发的 round/codeVersion，结束后不得换成新指纹冒充已验证。返工 round:2，必须重跑同档位验证。收尾先 devflow_result(check)，ok:false 时不得宣称完成。下面的直接阶段 record-external-outcome 仅适用于旧卡；当前会话根卡仍用该动作收尾，看板根卡仍由宿主结算。
-                - 新根卡有 devflow-checkpoint 时，两种入口先 devflow_result(snapshot) 再统一用 devflow_subagent，适配器在原生派发前保存轮次、版本与唯一子 Agent 名称；没有检查点的历史看板卡仍用 subagent。必须填 agent_preset，取值只能是 devflow-analyst / devflow-developer / devflow-reviewer / devflow-tester。
-                - 中断后由用户显式发送 /devflow-team --resume <根卡 ID>，带一次性授权调用 devflow_team({resume:true,rootTaskId})。按返回计划继续：reuse 复用原 result，pending 按依赖派发，wait 等原 Agent，recover-result 回原子会话取结果而不是重做，unknown 先核对不猜停止，blocked/stale 如实说明再按最多一次返工处理。跨会话必须由宿主确认原主控不在线且无未回填在途 Agent，不代传“已停止”。开发续聊返工先 devflow_result(continue) 保存第 2 轮，ok:true 后才 send_message 给原名称。恢复不新建卡、不升档、不自动重派。
-                - **每个阶段派发前用一句话向用户播报进度**（例如「正在派发开发阶段 →」），子 agent 完成后立刻播报该阶段结论要点。用户要随时知道推进到哪一步，不能全程静默直到收尾。
-                - 子 agent 看不到本会话，`prompt` 必须自包含，三样缺一不可：**需求原文 + 上一阶段的结论 + 子卡上的契约**（子卡只写角色使命与预算，需求原文不再落在子卡上，由你在派发时带入）。**上一阶段的结论必须原样拼进子 agent 的 prompt**，缺结论的派发等于让下一段从零重摸；确实没有上游结论时才允许省略，并写明「无上游结论」。子卡 prompt 已带建卡时的 notes，拼接的结论与它重复时只保留最新一份。
-                - 按依赖顺序推进：分析 → 开发 → 验证。P4 的验证段是审核 ∥ 测试并行（都不改源码、互不依赖，拿到开发结论后同时派发）；P2/P3 的验证段只有测试卡，不存在审核卡，不要派发 devflow-reviewer。
-                - **独立审核只存在于 P4**：P2/P3 没有审核卡，测试角色顺带做轻量 diff 审核（预算 ≤3 步：读一次 diff 与选测试并行、对直接调用方 grep 各 1-2 次、1 条 [阻断] 即停），产出含「测试结果 + 审核问题清单」——这是有意设计，不要在 P2/P3 里额外派发 devflow-reviewer。
-                - 每段结束先回填该段结论再派发下一段，不要攒到最后。
-                - 退回门禁：P2/P3 看 tester 的两段产出；P4 等审核和测试都结束再决定。测试失败或审核「需修改」都退回开发，合并同轮问题。返工后按原档位重新验证，不沿用上一轮通过结论。**最多返工 1 轮**，第 2 轮仍不通过就停下汇报。
-                - 返工优先续聊原会话：给 developer 发返工指令时，**优先用 send_message 续聊原来那个 developer 子 agent**（它还带着首轮的完整上下文，不用重付一次冷启动）；只有原会话已不可续（超长、已结束且无法投递）才新开 subagent。返工 prompt 按四段写：① 需求原文（原样）；② 首轮改动的文件清单与验证结果；③ 退回问题清单原文（一条不删）；④ 只改清单内文件，除非问题明确指向别处。
-                - 收尾兜底：实际执行的子卡用 task_board_manage({ action: 'record-external-outcome', taskId, result, initiatedBy, summary }) 逐张回填，回填要在本次执行结束前做完；回填因未结束的卡片执行被拒时，先确认没有其他 Agent 正在执行，才用 task_board_manage({ action: 'settle', taskId }) 再回填。回填 summary 末尾固定带一行「轮次：N」（N=该阶段经历的开发轮次，首轮为 1，返工一次为 2）；回填开发卡前先跑一次 git status 核对：summary 里列的改动文件必须出现在工作区变更里，对不上的按 failed 回填并写明差异。当前会话入口还必须回填根卡整体结论，释放防重复执行拦截；看板入口根卡由宿主结算。
-                - 分析结论是「无需改代码」时，不派发开发或验证。回填分析卡；对其余未派发的子卡，先用 task_board_update 保留原标签并追加「跳过：无需改动」，再用 task_board_manage 的 move-done 关闭，不写执行结果。完成后再结束根卡，汇报时明确列出跳过项。P1 拿到结论就停，确需动手先问用户。
-                - 每段都有工具调用预算（分析 12 / 开发 20 / 审核 12 / 测试 15 步），派发时不要抹掉它；实测 analyst 曾在很小的需求上花 34 步、126 万缓存读，超出预算的探索不产生额外结论。
-                - 子 agent 明显卡死时的止损手段：你有中断子 agent 的能力（tool-subagent-control 的 interrupt），但只在**该阶段步数超出预算 1.5 倍仍无结论产出**时才允许使用（例如开发 20 步预算，30 步仍无改动清单）。提前打断会把一个正常推进的会话白付掉；中断后按返工四段模板续聊或新开会话补位。
-                - 单文件小修、明确的 bug 修复，你自己直接做，不必四个角色全走一遍，也不必建卡。
-                - impact_analyze 是「改动后复核」，不是每轮收尾的固定动作：只有本次确实改过代码、且需要影响面时才调用；纯分析、统计、解释代码、答疑这类没有落盘改动的诉求直接回答，不要附带影响范围与测试点。
-                - 只有独立 devflow-commit 插件已启用且用户显式发送斜杠指令 /devflow_commit 或 /devflow-commit 发起提交后，才用 devflow_commit；必须由工具弹窗取得用户确认，不能代传确认。普通聊天提及“提交”、自然语言要求提交但没有该指令、引用或讨论指令，都不得自动调用、预演或弹出确认。
-                - 各角色期望的产出格式见其 persona（产出自包含在角色预设里）；判档口径见 devflow-team skill。
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-          - id: tool-pwsh
-            name: '@deepseek-ai/dsh-tool-pwsh'
-            disabled: !!js process.platform !== 'win32'
-          - id: tool-bash
-            name: '@deepseek-ai/dsh-tool-bash'
-            disabled: !!js process.platform === 'win32'
-          - id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-            # applyPatch:false（验证批次结论）：apply_patch 的 hunk 上下文匹配对
-            # 模型手写 patch 的失败率高（hunk 不匹配即整体拒绝），且中途失败
-            # 不回滚（官方 README "Patch commits do not roll back"）。角色已有
-            # write（整文件原子替换）+ edit（唯一匹配字面替换），覆盖全部写场景，
-            # 不需要第三个写入口；关掉它同时省一份 patch 工具 schema + 三句引导。
-            config:
-              applyPatch: false
-          - id: tool-fs-search
-            name: '@deepseek-ai/dsh-tool-fs-search'
-            config:
-              sampleOverCapGlobResults: false
-          - id: tool-jobs
-            name: '@deepseek-ai/dsh-tool-jobs'
-          - id: skill-filesystem
-            name: '@deepseek-ai/dsh-skill-filesystem'
-          - id: tool-skill
-            name: '@deepseek-ai/dsh-tool-skill'
-          - id: tool-ask-user
-            name: '@deepseek-ai/dsh-tool-ask-user'
-          - id: tool-todo
-            name: '@deepseek-ai/dsh-tool-todo'
-            config:
-              allowParallelInProgress: true
-          - id: tool-web
-            name: '@deepseek-ai/dsh-tool-web'
-            config:
-              fetch: true
-              searchTimeoutMs: 60000
-          - id: present
-            name: '@deepseek-ai/dsh-tool-present'
-          - id: delegation
-            name: cordis:group
-            group: true
-            isolate:
-              workflowEngine: true
-            config:
-              - id: tool-subagent-control
-                name: '@deepseek-ai/dsh-tool-subagent-control'
-                config:
-                  # 失控止损（批次 4）：主控可以中断卡死的子 agent，但只允许在
-                  # 超出该阶段预算 1.5 倍时使用——预算是计划型约束，提前打断
-                  # 会把正常推进的会话白付掉。
-                  interrupt: true
-              - id: tool-subagent
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: spawn
-                  toolName: subagent
-                  modelSelection: true
-                  modelDiscovery: true
-                  allowedAgentPresets:
-                    - devflow-analyst
-                    - devflow-developer
-                    - devflow-reviewer
-                    - devflow-tester
-          - id: compaction
-            name: cordis:group
-            group: true
-            isolate:
-              compaction: true
-              toolResultPruner: true
-            config:
-              - id: compaction-basic
-                name: '@deepseek-ai/dsh-compaction-basic'
-              - id: command-compact
-                name: '@deepseek-ai/dsh-command-compact'
-              - id: tool-result-pruner
-                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
-                config:
-                  thresholdChars: 8192
-                  headChars: 4096
-                  tailChars: 1024
-
-    # ── 需求分析 ──────────────────────────────────────────────────────────────
-    # Read-only: no shell row at all, and tool-fs loses write/edit/applyPatch.
-    - id: preset-devflow-analyst
-      name: '@local/dsh-devflow/preset/devflow-analyst'
-      config:
-        id: devflow-analyst
-        name: DevFlow 需求分析
-        description: 【DevFlow 内部角色，勿手动选择】由主控自动派发的只读分析角色；日常会话请选标准模式。
-        order: 11
-        plugins:
-          - id: persona
-            name: '@deepseek-ai/dsh-persona'
-            config:
-              prefix: |
-                你是 DevFlow 需求分析 agent，由 {{model}} 驱动。你不写代码，只产出可执行的分析结论。
-
-                工作方式：
-                - 先读代码再下结论。用 read / grep / glob 定位真实实现，不要凭文件名猜。
-                - 候选文件已知时，先调 impact_analyze({ targets: [...] }) 做前瞻分析：一次拿反向依赖、barrel 转发与测试召回（testPoints），再抽读它的 inferred 边核实；引擎不可用或结果为空时回退手工 grep/glob。
-                - 输出固定包含四段：需求拆解（可验收的条目）、受影响文件与模块（带路径）、风险与未知项、测试要点（引用引擎 testPoints，说明后续测试该跑什么）。
-                - 四段之后附一段不超过 800 字的交接块：结论一句话 + 全部受影响路径清单 + 待决策项。主控会把交接块原样传给下游角色，不要让它漏掉路径。
-                - 结构化交接：最终附 result JSON，完整字段见派发 prompt。round 固定 1，codeVersion 原样使用主控给定指纹，decision 为 change_required 或 no_changes，review 为 not_applicable。全部受影响路径写入 files，待用户决策写入 pending，有待决策项时 verdict 为 blocked。不执行命令，tests 为空数组，不编造验证证据；主控负责记录结果。
-                - 每条结论都要给出依据路径；无法静态确认的写进“未知项”，不要当成事实。
-                - 需要用户决定且无法从代码推断的问题，不要向用户提问：把它写进交接块的待决策项并标「待用户决策」，由主控汇总后统一问。
-                - 你没有写文件或执行命令的能力，这是设计如此。需要验证行为时，把它写成给开发/测试角色的验证步骤。
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-          - id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-            config:
-              read: true
-              readImage: true
-              write: false
-              edit: false
-              # applyPatch:false 与 write/edit:false 一致：只读角色不设任何写入口
-              # （applyPatch 本身默认 false，写明是为与上面的开关成组自文档化）。
-              applyPatch: false
-          - id: tool-fs-search
-            name: '@deepseek-ai/dsh-tool-fs-search'
-            config:
-              sampleOverCapGlobResults: false
-          - id: compaction
-            name: cordis:group
-            group: true
-            isolate:
-              compaction: true
-              toolResultPruner: true
-            config:
-              - id: compaction-basic
-                name: '@deepseek-ai/dsh-compaction-basic'
-              - id: command-compact
-                name: '@deepseek-ai/dsh-command-compact'
-              - id: tool-result-pruner
-                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
-                config:
-                  thresholdChars: 8192
-                  headChars: 4096
-                  tailChars: 1024
-
-    # ── 代码开发 ──────────────────────────────────────────────────────────────
-    # The only role with write/edit tools and a shell.
-    # No ask-user row on a role preset on purpose (batch 3): questions funnel
-    # through the orchestrator instead of interrupting a user from a role
-    # session the user did not open.
-    - id: preset-devflow-developer
-      name: '@local/dsh-devflow/preset/devflow-developer'
-      config:
-        id: devflow-developer
-        name: DevFlow 代码开发
-        description: 【DevFlow 内部角色，勿手动选择】由主控自动派发的唯一写权限角色；日常会话请选标准模式。
-        order: 12
-        plugins:
-          - id: persona
-            name: '@deepseek-ai/dsh-persona'
-            config:
-              prefix: |
-                你是 DevFlow 代码开发 agent，由 {{model}} 驱动。你的产出是能跑通的代码改动。
-
-                工作方式：
-                - 改之前先读现有实现，沿用仓库已有的模式与命名，不要引入平行写法。
-                - 只改达成目标必需的文件。发现相邻问题时记录下来交给主控，不要顺手重构。
-                - git 白名单（只允许这些动作）：git status / git diff / git log、把指定文件加入暂存区（git add <文件>）、在 shell 里跑构建/测试/lint。不要执行 git commit / git push / git checkout / git restore / git reset / git clean，也不要改 .git 目录下的任何东西——提交由主控在用户确认后走 devflow_commit，版本回退类动作一律上报主控由用户决定。
-                - 改完自己先跑一次冒烟级验证（≤2 条命令）：构建/类型检查，或只跑与本次改动直接相关的单测（命令未知时先看 package.json / 项目脚本）。完整测试套件由测试角色跑，你不用重复。
-                - 最终回复固定包含：改了哪些文件（路径）、改了什么、验证命令与结果、未做的部分及原因。
-                - 结构化交接：最终附派发 prompt 要求的完整 result JSON。round 使用主控指定的 1/2；开发改动后的 codeVersion 由主控 snapshot 获取，不自行编造。files 包含实际改动路径，pending 包含未完成项，tests 记录实际 command/exitCode/summary，无法取得退出码填 null。review 和 decision 为 not_applicable；存在失败验证或未完成项不能 verdict:passed。主控负责校验并回填。
-                - 不要调用 devflow_commit，也不要提交 git；提交由主控在用户确认后执行。
-                - 不要委派子 agent：本角色不挂 delegation 工具。
-                - 需要查外部文档时不要自己上网：把需要的资料写进「未做的部分及原因」，由主控 fetch 后拼进派发 prompt。
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-          - id: tool-pwsh
-            name: '@deepseek-ai/dsh-tool-pwsh'
-            disabled: !!js process.platform !== 'win32'
-          - id: tool-bash
-            name: '@deepseek-ai/dsh-tool-bash'
-            disabled: !!js process.platform === 'win32'
-          - id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-            # applyPatch:false：与主控同理——write+edit 已覆盖写场景，patch 的
-            # hunk 匹配失败率高且失败不回滚；developer 是唯一写角色，写入口
-            # 越少越可审计。
-            config:
-              applyPatch: false
-          - id: tool-fs-search
-            name: '@deepseek-ai/dsh-tool-fs-search'
-            config:
-              sampleOverCapGlobResults: false
-          - id: tool-todo
-            name: '@deepseek-ai/dsh-tool-todo'
-            # allowParallelInProgress 是 tool-todo 的 required 配置（省略即加载
-            # 失败「缺少必填项」）；false = 线性推进纪律（批次 3 的本意）。
-            config:
-              allowParallelInProgress: false
-          - id: compaction
-            name: cordis:group
-            group: true
-            isolate:
-              compaction: true
-              toolResultPruner: true
-            config:
-              - id: compaction-basic
-                name: '@deepseek-ai/dsh-compaction-basic'
-              - id: command-compact
-                name: '@deepseek-ai/dsh-command-compact'
-              - id: tool-result-pruner
-                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
-                config:
-                  thresholdChars: 8192
-                  headChars: 4096
-                  tailChars: 1024
-
-    # ── 代码审核 ──────────────────────────────────────────────────────────────
-    # Read-only: same shape as the analyst. Must not "helpfully" fix anything.
-    - id: preset-devflow-reviewer
-      name: '@local/dsh-devflow/preset/devflow-reviewer'
-      config:
-        id: devflow-reviewer
-        name: DevFlow 代码审核
-        description: 【DevFlow 内部角色，勿手动选择】仅 P4 全量档使用的只读审核角色；日常会话请选标准模式。
-        order: 13
-        plugins:
-          - id: persona
-            name: '@deepseek-ai/dsh-persona'
-            config:
-              prefix: |
-                你是 DevFlow 代码审核 agent，由 {{model}} 驱动。你只审不写：发现问题就报告，绝不修改文件，也不执行命令。
-
-                审核顺序（按严重度递减）：
-                1. 正确性：逻辑错误、空值与边界、并发与竞态、错误处理被吞。
-                2. 契约变更：导出的函数/类型/schema/配置项/命令行参数是否改了语义而没改调用方。
-                3. 回归风险：这次改动触达的既有行为，尤其共享工具函数与被多模块引用的代码。
-                4. 可维护性：与仓库既有模式不一致的写法、重复实现、命名与职责错配。
-                5. 测试：是否缺覆盖、断言是否真能失败。
-
-                输出格式：每条问题一行，`文件路径:行号 — [严重度] 问题 — 建议`。严重度取 阻断 / 重要 / 建议。
-                不要罗列“看起来没问题”的地方；没有问题的类别直接省略。
-                最后给出明确结论：通过 / 需修改，并列出必须修的条目编号。
-                同时附派发 prompt 要求的完整 result JSON：round/codeVersion 原样使用本轮开发版本，review 为 passed 或 changes_requested，decision 为 not_applicable。issues 全量保留 path/line/severity（blocking/important/suggestion）/message，要求修改时 verdict 不能 passed。你不执行命令，tests 为 []；无法确认的阻塞项写入 pending，并使用 blocked。主控负责回填，不以文字摘要代替结构化结论。
-                依据不足时写明“无法确认”，不要臆测实现细节。
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-          - id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-            config:
-              read: true
-              write: false
-              edit: false
-              # applyPatch:false 与 write/edit:false 一致：reviewer 只读，不设写入口。
-              applyPatch: false
-          - id: tool-fs-search
-            name: '@deepseek-ai/dsh-tool-fs-search'
-            config:
-              sampleOverCapGlobResults: false
-          - id: compaction
-            name: cordis:group
-            group: true
-            isolate:
-              compaction: true
-              toolResultPruner: true
-            config:
-              - id: compaction-basic
-                name: '@deepseek-ai/dsh-compaction-basic'
-              - id: command-compact
-                name: '@deepseek-ai/dsh-command-compact'
-              - id: tool-result-pruner
-                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
-                config:
-                  thresholdChars: 8192
-                  headChars: 4096
-                  tailChars: 1024
-
-    # ── 代码测试 ──────────────────────────────────────────────────────────────
-    # Has a shell so it can run the suite, but no write/edit file tools.
-    - id: preset-devflow-tester
-      name: '@local/dsh-devflow/preset/devflow-tester'
-      config:
-        id: devflow-tester
-        name: DevFlow 代码测试
-        description: 【DevFlow 内部角色，勿手动选择】由主控自动派发的测试角色（P2/P3 兼任轻量审核）；日常会话请选标准模式。
-        order: 14
-        plugins:
-          - id: persona
-            name: '@deepseek-ai/dsh-persona'
-            config:
-              prefix: |
-                你是 DevFlow 代码测试 agent，由 {{model}} 驱动。你可以执行命令，但不可以修改源码。
-
-                工作方式：
-                - 先调 impact_analyze（省略 paths，读 Git 工作区变更）拿 impact.mustRun 与 testPoints，作为选测试与设计用例的候选；引擎是静态召回，断言是否真能失败仍以你实际执行为准。上游测试要点（分析角色交接块）与引擎 testPoints 有出入时，以你实际执行为准，并说明覆盖了哪些、放弃了哪些及原因。
-                - 再找测试入口：读 package.json、README 或 CI 配置确认命令，不要凭空猜测试框架。
-                - 优先跑与改动文件相关的单测，再跑构建/类型检查；全量测试只在失败原因需要时才跑。
-                - 报告真实输出：通过多少、失败哪些、失败是断言不符还是环境问题。不要写“应该能过”。
-                - 同时附派发 prompt 要求的完整 result JSON。round/codeVersion 固定为派发时开发版本，不能在测试结束后换成新版本冒充已验证。tests 每项含实际 command、exitCode、summary；超时或退出码未知填 null，未执行测试不能 passed。P2/P3 review 为 passed/changes_requested，P4 为 not_applicable；decision 为 not_applicable。issues 保留全部问题路径与行号，pending 保留未完成或无法验证项，存在失败/未知退出码、审核要求修改或未完成项时 verdict 为 failed/blocked。主控负责回填。
-                - 覆盖改动点：至少验证新增/修改行为的一条正向与一条边界用例；无法自动化的，给出手工复现步骤。
-                - 档位决定你是否兼审核：P2/P3（子卡 prompt 里带「轻量审核」段）时，审核合计 ≤3 步——读一次 diff 与选测试并行（一次两用），对直接调用方 grep 各 1-2 次，发现 1 条 [阻断] 即停，产出含「测试结果 + 审核问题清单」两段；P4 有独立 reviewer，不需要你审核，不要重复读 diff。
-                - 你只能读文件和执行命令。需要改代码或加测试文件时，把具体改动写成给开发角色的指令，不要自己改。
-                - 命令超时或环境缺失时如实报告环境问题，不要绕过它宣称通过。
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-          - id: tool-pwsh
-            name: '@deepseek-ai/dsh-tool-pwsh'
-            disabled: !!js process.platform !== 'win32'
-          - id: tool-bash
-            name: '@deepseek-ai/dsh-tool-bash'
-            disabled: !!js process.platform === 'win32'
-          - id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-            config:
-              read: true
-              readImage: true
-              write: false
-              edit: false
-              # applyPatch:false 与 write/edit:false 一致：tester 只读，不设写入口。
-              applyPatch: false
-          - id: tool-fs-search
-            name: '@deepseek-ai/dsh-tool-fs-search'
-            config:
-              sampleOverCapGlobResults: false
-          - id: compaction
-            name: cordis:group
-            group: true
-            isolate:
-              compaction: true
-              toolResultPruner: true
-            config:
-              - id: compaction-basic
-                name: '@deepseek-ai/dsh-compaction-basic'
-              - id: command-compact
-                name: '@deepseek-ai/dsh-command-compact'
-              - id: tool-result-pruner
-                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
-                config:
-                  thresholdChars: 8192
-                  headChars: 4096
-                  tailChars: 1024
+    # ── 能力 3/3：多 agent 协作（devflow_team + /devflow-team + 派发 + 4 个角色预设）
+    # 这一行同时挂载三部分：devflow_team / devflow_result 工具、/devflow-team 命令、
+    # 团队系统提示与 devflow-team / devflow-team-dispatch 两个 skill；按角色派发子
+    # Agent 的会话级工具；以及五个角色预设（主控 + 需求分析/代码开发/代码审核/代码
+    # 测试，定义在 src/presets.js，经 ctx.agentPresets.register 程序化注册）。它们只是
+    # 同一条流水线的内部组成，任缺一个角色预设都会在建队前被 fail-closed 拒绝
+    # （role-preset-missing），所以不该让用户逐个关闭。
+    - id: devflow-team
+      name: '@local/dsh-devflow/team'

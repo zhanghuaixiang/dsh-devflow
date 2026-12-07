@@ -1,7 +1,7 @@
 import { createCommitTool } from './src/tool.js'
 import { createCommitCommandHandler } from './src/commands.js'
 import { resolveConfig } from './src/config.js'
-import { createRootResolver, hideInRolePresets } from './index.js'
+import { createRootResolver, hideInRolePresets } from './src/shared.js'
 import { createCommandAuth } from './src/command-auth.js'
 
 export const name = 'devflow-commit'

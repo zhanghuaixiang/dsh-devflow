@@ -5,12 +5,15 @@ import { createCommitCommandHandler, createReviewCommandHandler, createTeamComma
 import { formatCommitMessage } from '../src/changes/commit.js'
 import { apply as applyMain } from '../index.js'
 import { apply as applyCommit } from '../commit-plugin.js'
+import { apply as applyTeam } from '../team-plugin.js'
 import { createCommandAuth } from '../src/command-auth.js'
 
-// Mirror the two independent Host rows declared by the bundle.
+// Mirror the three independent capability rows declared by the bundle:
+// 影响分析 (devflow) / 代码提交 (devflow-commit) / 多 agent 协作 (devflow-team).
 function apply(ctx, config = {}) {
   applyMain(ctx, config)
   applyCommit(ctx, config)
+  applyTeam(ctx, config)
 }
 
 test('解析中文粘连形式：需求开发BASE3.2.1', () => {
@@ -367,6 +370,7 @@ function registrationContext() {
 test('关闭独立提交插件不影响 impact/team，也不残留提交注册', () => {
   const { context, tools, commands, skills, sections } = registrationContext()
   applyMain(context)
+  applyTeam(context)
   applyCommit(context, { enabled: false })
   assert.deepEqual([...tools.keys()].sort(), ['devflow_result', 'devflow_team', 'impact_analyze'])
   assert.deepEqual([...commands.keys()].sort(), ['devflow-review', 'devflow-team'])
@@ -405,7 +409,7 @@ test('提交入口提示统一限定为显式斜杠指令，不接受自然语�
     sections.get('devflow-commit').text(),
     skills.get('devflow-team-dispatch').content,
     skills.get('devflow-review').content,
-    readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8'),
+    readFileSync(new URL('../src/presets.js', import.meta.url), 'utf8'),
     readFileSync(new URL('../README.md', import.meta.url), 'utf8'),
   ]
   for (const text of texts) {
@@ -492,6 +496,7 @@ test('恢复授权绑定原根卡和恢复意图，不接受模型改档或普�
   context.get = name => name === 'taskBoard' ? board : get(name)
   context.tools.get = () => ({})
   applyMain(context)
+  applyTeam(context)
   const tool = tools.get('devflow_team').tool
   assert.equal(tool.parameters.required.includes('pipeline'), false)
   const messages = []
@@ -511,7 +516,7 @@ test('恢复授权绑定原根卡和恢复意图，不接受模型改档或普�
   assert.equal(creates, 1)
 })
 
-test('主插件只挂载会话防重复执行拦截，不挂载看板自动展开入口', () => {
+test('多 agent 协作单元只挂载会话防重复执行拦截，不挂载看板自动展开入口', () => {
   const { context } = registrationContext()
   let registered = 0
   context.inject = (services, callback) => {
@@ -521,7 +526,7 @@ test('主插件只挂载会话防重复执行拦截，不挂载看板自动展�
       registered++
     } } })
   }
-  applyMain(context)
+  applyTeam(context)
   assert.equal(registered, 1)
 })
 
@@ -549,9 +554,10 @@ test('提交授权绑定类型和编号，不能把模型的确认参数传给�
   }, { agent }), { type: 'feature', id: 'BASE3.2.1' })
 })
 
-test('两个插件均关闭时不注册任何功能', () => {
+test('三个插件均关闭时不注册任何功能', () => {
   const { context, tools, commands, skills, sections } = registrationContext()
   applyMain(context, { enabled: false })
   applyCommit(context, { enabled: false })
+  applyTeam(context, { enabled: false })
   for (const registry of [tools, commands, skills, sections]) assert.equal(registry.size, 0)
 })

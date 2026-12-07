@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DevFlow Multi-agent Collaboration",
+    "description": "Explicit multi-agent collaboration: after /devflow-team [P0-P4] <requirement>, DevFlow creates board cards and dispatches analyst/developer/reviewer/tester role sub-agents. Disabling it turns /devflow-team off; impact analysis and conventional commits are unaffected."
+  }
+}

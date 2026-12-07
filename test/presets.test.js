@@ -4,9 +4,13 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { PRESET_DEFINITIONS } from '../src/presets.js'
 
-const patchPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'cordis.patch.yml')
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const patchPath = join(root, 'cordis.patch.yml')
 const patchText = readFileSync(patchPath, 'utf8')
+const presetsText = readFileSync(join(root, 'src', 'presets.js'), 'utf8')
+const teamPluginText = readFileSync(join(root, 'team-plugin.js'), 'utf8')
 
 /**
  * `cordis.patch.yml` is loaded by the DSH Loader, which registers a `!!js` tag.
@@ -44,93 +48,103 @@ function parsePatch() {
 }
 
 const patches = skip ? [] : parsePatch()
-const rows = patches.flatMap(patch => patch.insert)
-const presetModulePrefix = '@local/dsh-devflow/preset/'
-const presetRows = rows.filter(row => row.name?.startsWith(presetModulePrefix))
-const presetIds = presetRows.map(row => row.config.id)
+const topRows = patches.flatMap(patch => patch.insert)
+
+/**
+ * The five role presets are no longer Loader rows: they live in `src/presets.js`
+ * and are registered from team-plugin.js through `ctx.agentPresets.register()`.
+ * The patch therefore only carries the three user-facing capability rows, and
+ * every preset assertion below reads the module, not the YAML.
+ */
 const ROLES = ['devflow-analyst', 'devflow-developer', 'devflow-reviewer', 'devflow-tester']
 /**
  * The orchestrator's preset id is the task board's hard-coded `liangshen`: the
  * board force-launches every card that still has unfinished subtasks under that
- * literal id, so this row must carry it exactly.
+ * literal id, so the definition must carry it exactly.
  */
 const ORCHESTRATOR = 'liangshen'
 
-test('设置中的 5 个预设入口分别提供中英文角色名', () => {
-  const entries = Array.from(patchText.matchAll(/^    - id: preset-(\S+)\r?\n      name: '([^']+)'/gm))
-  assert.deepEqual(entries.map(([, id]) => id), [ORCHESTRATOR, ...ROLES])
-  const titles = ['主控', '需求分析', '代码开发', '代码审核', '代码测试']
-  const english = new Set()
-  for (const [i, [, id, specifier]] of entries.entries()) {
-    assert.equal(specifier, `${presetModulePrefix}${id}`)
-    assert.equal(import.meta.resolve(specifier), new URL('../src/preset.js', import.meta.url).href)
-    assert.throws(() => import.meta.resolve(`${specifier}/icon`), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' })
-    const title = locale => JSON.parse(readFileSync(new URL(import.meta.resolve(`${specifier}/locale/${locale}.json`)), 'utf8')).meta.title
-    assert.equal(title('zh'), `DevFlow ${titles[i]}`)
-    assert.match(title('en'), /^DevFlow \S/)
-    english.add(title('en'))
-  }
-  assert.equal(english.size, entries.length)
-})
-
-/**
- * js-yaml-free guard rails: when js-yaml is not resolvable from this workspace,
- * the structured assertions above are skipped entirely — including the
- * "read-only roles must not mount a shell" guard. These regex checks on the raw
- * patch text keep the critical tool boundaries protected in every environment.
- * They assert only stable, single-line shapes; anything structural stays in the
- * YAML-parsed tests.
- */
-test('patch 文本守护：只读角色无 shell 行（不依赖 js-yaml）', { skip: skip ? false : undefined }, () => {
-  const blockOf = (presetId) => {
-    const start = patchText.indexOf(`id: ${presetId}`)
-    assert.ok(start > 0, `preset ${presetId} not found in patch text`)
-    const next = patchText.indexOf('- id: preset-', start + 1)
-    return patchText.slice(start, next === -1 ? patchText.length : next)
-  }
-  for (const role of ['devflow-analyst', 'devflow-reviewer']) {
-    const block = blockOf(role)
-    assert.ok(!/name: '@deepseek-ai\/dsh-tool-pwsh'/.test(block), `${role} must not mount pwsh`)
-    assert.ok(!/name: '@deepseek-ai\/dsh-tool-bash'/.test(block), `${role} must not mount bash`)
-    assert.ok(!/name: '@deepseek-ai\/dsh-tool-subagent'/.test(block), `${role} must not mount subagent`)
-  }
-  const developer = blockOf('devflow-developer')
-  assert.ok(!/name: '@deepseek-ai\/dsh-tool-web'/.test(developer), 'developer must not mount tool-web')
-  assert.ok(!/name: '@deepseek-ai\/dsh-tool-present'/.test(developer), 'developer must not mount present')
-})
-
-const byId = id => presetRows.find(row => row.config.id === id)
-/** Preset rows may nest entry lists inside a `cordis:group`; these tests want them flat. */
+const presetIds = PRESET_DEFINITIONS.map(preset => preset.id)
+const byId = id => PRESET_DEFINITIONS.find(preset => preset.id === id)
+/** Presets may nest entry lists inside a `cordis:group`; these tests want them flat. */
 const flatten = entries => entries.flatMap(entry => (
   Array.isArray(entry.config) ? [entry, ...flatten(entry.config)] : [entry]
 ))
-const pluginsOf = id => flatten(byId(id).config.plugins)
+const pluginsOf = id => flatten(byId(id).plugins)
 const pluginNamed = (id, name) => pluginsOf(id).find(plugin => plugin.name === name)
 
 test('patch 保留原有 devflow Host 行', { skip }, () => {
-  const host = rows.find(row => row.id === 'devflow')
+  const host = topRows.find(row => row.id === 'devflow')
   assert.ok(host, 'missing the `id: devflow` insert row')
   assert.equal(host.name, '@local/dsh-devflow')
   assert.equal(host.config.maxDepth, 3)
   assert.equal(patches.length, 1, 'the bundle patch is a single insert')
 })
 
-test('声明 5 个预设，id 与顺序符合预期', { skip }, () => {
+test('顶层只有三条能力开关：影响分析 / 代码提交 / 多 agent 协作', { skip }, () => {
+  assert.deepEqual(topRows.map(row => row.id), ['devflow', 'devflow-commit', 'devflow-team'])
+  // Every Loader row is a Settings switch, so a non-group row here is exactly
+  // one toggle. No `cordis:group` wrapper may reappear: a group does not
+  // collapse its children in the inventory, it only adds rows.
+  assert.ok(topRows.every(row => row.group !== true), 'capability rows must be plain, not grouped')
+})
+
+test('提交是可单独禁用的 Host 行，入口在包导出与发布清单中', { skip }, () => {
+  const commit = topRows.find(row => row.id === 'devflow-commit')
+  assert.ok(commit)
+  assert.equal(commit.name, '@local/dsh-devflow/commit')
+  assert.equal(commit.disabled, false)
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.exports['./commit'], './commit-plugin.js')
+  assert.ok(pkg.files.includes('commit-plugin.js'))
+})
+
+test('多 agent 协作是单行插件开关，中英文名与导出齐备', { skip }, () => {
+  const team = topRows.find(row => row.id === 'devflow-team')
+  assert.ok(team, 'missing the devflow-team capability row')
+  assert.equal(team.name, '@local/dsh-devflow/team')
+  assert.notEqual(team.group, true, 'the capability must be a single switch, not a group')
+  assert.ok(!Array.isArray(team.config), 'a plain plugin row has no nested row list')
+
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.exports['./team'], './team-plugin.js')
+  assert.equal(pkg.exports['./team/locale/*.json'], './locale/team/*.json')
+  assert.ok(pkg.files.includes('team-plugin.js'))
+  assert.ok(pkg.files.includes('locale/team'))
+  const teamTitle = locale => JSON.parse(readFileSync(new URL(import.meta.resolve(`@local/dsh-devflow/team/locale/${locale}.json`)), 'utf8')).meta.title
+  assert.equal(teamTitle('zh'), 'DevFlow 多 Agent 协作')
+  assert.match(teamTitle('en'), /^DevFlow \S/)
+})
+
+test('派发与预设注册收进团队插件行，patch 不再有它们的行', { skip }, () => {
+  assert.match(teamPluginText, /PRESET_DEFINITIONS/, 'team-plugin 应引用预设定义')
+  assert.match(teamPluginText, /agentPresets/, 'team-plugin 应通过 agentPresets 注册')
+  assert.match(teamPluginText, /team-delegation\.js/, 'team-plugin 应承载派发能力')
+  const rowNames = topRows.map(row => row.name)
+  assert.ok(!rowNames.some(name => name?.includes('/preset/')), 'patch 不再有预设行')
+  assert.ok(!rowNames.includes('@local/dsh-devflow/delegation'), 'patch 不再有派发行')
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.ok(
+    !Object.keys(pkg.exports).some(key => key.startsWith('./preset/')),
+    'preset 子路径导出应随 Loader 行一并移除',
+  )
+  assert.ok(!pkg.files.includes('locale/preset'), 'locale/preset 已不再随包发布')
+})
+
+test('声明 5 个预设，id 与顺序符合预期', () => {
   assert.deepEqual(presetIds, [
     ORCHESTRATOR,
     ...ROLES,
   ])
-  const orders = presetRows.map(row => row.config.order)
+  const orders = PRESET_DEFINITIONS.map(preset => preset.order)
   assert.deepEqual(orders, [...orders].sort((a, b) => a - b), 'preset order must be ascending')
-  for (const row of presetRows) {
-    assert.match(row.id, /^preset-/, `Loader row id for ${row.config.id} should be preset-<id>`)
-    assert.equal(row.id, `preset-${row.config.id}`)
-    assert.ok(row.config.name, `${row.config.id} needs a display name`)
-    assert.ok(row.config.description, `${row.config.id} needs a description`)
+  for (const preset of PRESET_DEFINITIONS) {
+    assert.ok(preset.name, `${preset.id} needs a display name`)
+    assert.ok(preset.description, `${preset.id} needs a description`)
   }
 })
 
-test('每个预设至少挂载 persona 与 compaction', { skip }, () => {
+test('每个预设至少挂载 persona 与 compaction', () => {
   for (const id of presetIds) {
     const names = pluginsOf(id).map(plugin => plugin.name)
     assert.ok(names.includes('@deepseek-ai/dsh-persona'), `${id} is missing persona`)
@@ -139,7 +153,7 @@ test('每个预设至少挂载 persona 与 compaction', { skip }, () => {
   }
 })
 
-test('预设内 plugin id 唯一，name 均可解析', { skip }, () => {
+test('预设内 plugin id 唯一，name 均可解析', () => {
   for (const id of presetIds) {
     const ids = pluginsOf(id).map(plugin => plugin.id)
     assert.equal(new Set(ids).size, ids.length, `${id} has duplicate plugin ids`)
@@ -153,21 +167,20 @@ test('预设内 plugin id 唯一，name 均可解析', { skip }, () => {
   }
 })
 
-test('!!js 只出现在 disabled 上', { skip }, () => {
-  const walk = (entries, owner) => {
+test('patch 不再需要 !!js，平台差异改由运行期布尔承担', () => {
+  assert.ok(!/!!js/.test(patchText), 'patch 已无 !!js')
+  const walk = entries => {
     for (const entry of entries) {
-      for (const [key, value] of Object.entries(entry)) {
-        if (value && typeof value === 'object' && 'js' in value) {
-          assert.equal(key, 'disabled', `${owner}: !!js used on "${key}"`)
-        }
+      if ('disabled' in entry) {
+        assert.equal(typeof entry.disabled, 'boolean', `${entry.id}: disabled 必须是运行期布尔`)
       }
-      if (Array.isArray(entry.config)) walk(entry.config, `${owner}/${entry.id}`)
+      if (Array.isArray(entry.config)) walk(entry.config)
     }
   }
-  walk(rows, 'root')
+  for (const preset of PRESET_DEFINITIONS) walk(preset.plugins)
 })
 
-test('只有主控声明 allowedAgentPresets，且取值恰好是四个角色', { skip }, () => {
+test('只有主控声明 allowedAgentPresets，且取值恰好是四个角色', () => {
   const delegating = presetIds.filter(id => pluginNamed(id, '@deepseek-ai/dsh-tool-subagent'))
   assert.deepEqual(delegating, [ORCHESTRATOR], 'only the orchestrator may delegate')
 
@@ -177,7 +190,7 @@ test('只有主控声明 allowedAgentPresets，且取值恰好是四个角色', 
   assert.equal(tool.config.toolName, 'subagent')
 })
 
-test('allowedAgentPresets 只引用已声明的预设', { skip }, () => {
+test('allowedAgentPresets 只引用已声明的预设', () => {
   const declared = new Set(presetIds)
   for (const id of presetIds) {
     const tool = pluginNamed(id, '@deepseek-ai/dsh-tool-subagent')
@@ -188,7 +201,7 @@ test('allowedAgentPresets 只引用已声明的预设', { skip }, () => {
   }
 })
 
-test('角色预设不挂 delegation，委托树只能有一层', { skip }, () => {
+test('角色预设不挂 delegation，委托树只能有一层', () => {
   for (const role of ROLES) {
     const names = pluginsOf(role).map(plugin => plugin.name)
     for (const forbidden of [
@@ -202,7 +215,7 @@ test('角色预设不挂 delegation，委托树只能有一层', { skip }, () =>
   }
 })
 
-test('只读角色没有 shell 行，也没有写权限', { skip }, () => {
+test('只读角色没有 shell 行，也没有写权限', () => {
   for (const role of ['devflow-analyst', 'devflow-reviewer']) {
     const names = pluginsOf(role).map(plugin => plugin.name)
     assert.ok(!names.includes('@deepseek-ai/dsh-tool-pwsh'), `${role} must not mount pwsh`)
@@ -215,7 +228,7 @@ test('只读角色没有 shell 行，也没有写权限', { skip }, () => {
   }
 })
 
-test('测试角色能执行命令但不能写文件', { skip }, () => {
+test('测试角色能执行命令但不能写文件', () => {
   const names = pluginsOf('devflow-tester').map(plugin => plugin.name)
   const hasShell = names.includes('@deepseek-ai/dsh-tool-pwsh') || names.includes('@deepseek-ai/dsh-tool-bash')
   assert.ok(hasShell, 'devflow-tester needs a shell to run tests')
@@ -225,7 +238,7 @@ test('测试角色能执行命令但不能写文件', { skip }, () => {
   assert.equal(fs.config.applyPatch, false)
 })
 
-test('可写角色只有主控与开发，且开发带 shell', { skip }, () => {
+test('可写角色只有主控与开发，且开发带 shell', () => {
   // tool-fs defaults `write`/`edit` to true, so an omitted key means "can write".
   const writers = presetIds.filter((id) => {
     const fs = pluginNamed(id, '@deepseek-ai/dsh-tool-fs')
@@ -239,7 +252,7 @@ test('可写角色只有主控与开发，且开发带 shell', { skip }, () => {
   assert.ok(names.includes('@deepseek-ai/dsh-tool-todo'))
 })
 
-test('persona 都使用 {{model}} 变量并被 interpolation 覆盖', { skip }, () => {
+test('persona 都使用 {{model}} 变量并被 interpolation 覆盖', () => {
   for (const id of presetIds) {
     const persona = pluginNamed(id, '@deepseek-ai/dsh-persona')
     assert.ok(persona.config.prefix.includes('{{model}}'), `${id} persona should mention {{model}}`)
@@ -247,7 +260,7 @@ test('persona 都使用 {{model}} 变量并被 interpolation 覆盖', { skip }, 
   }
 })
 
-test('developer 瘦身：不挂 tool-web 与 present，todo 不允许并行挂起', { skip }, () => {
+test('developer 瘦身：不挂 tool-web 与 present，todo 不允许并行挂起', () => {
   const names = pluginsOf('devflow-developer').map(plugin => plugin.name)
   assert.ok(!names.includes('@deepseek-ai/dsh-tool-web'), 'developer must not mount tool-web（查文档由主控 fetch 后拼进 prompt）')
   assert.ok(!names.includes('@deepseek-ai/dsh-tool-present'), 'developer must not mount present（产出是文本汇报给主控）')
@@ -258,7 +271,7 @@ test('developer 瘦身：不挂 tool-web 与 present，todo 不允许并行挂�
   assert.equal(todo.config?.allowParallelInProgress, false, 'allowParallelInProgress 必须显式声明为 false（required 配置）')
 })
 
-test('persona 与 TEAM_ROLES 契约一致：产出清单与引擎接线两边都提', { skip }, () => {
+test('persona 与 TEAM_ROLES 契约一致：产出清单与引擎接线两边都提', () => {
   // 引擎接线（批次 1）：persona 与卡 prompt 必须同向提示 impact_analyze，
   // 否则一边教用引擎、一边只教 grep，行为会取决于哪份指令后读到。
   const analyst = pluginNamed('devflow-analyst', '@deepseek-ai/dsh-persona').config.prefix
@@ -272,7 +285,7 @@ test('persona 与 TEAM_ROLES 契约一致：产出清单与引擎接线两边都
   assert.match(developer, /完整测试套件由测试角色跑/)
 })
 
-test('批次 3 persona 契约：交接块 / 不提问 / 审核档位 / 返工四段模板', { skip }, () => {
+test('批次 3 persona 契约：交接块 / 不提问 / 审核档位 / 返工四段模板', () => {
   // B5：analyst 第四段从「验收标准」换成「测试要点」，并带 ≤800 字交接块
   const analyst = pluginNamed('devflow-analyst', '@deepseek-ai/dsh-persona').config.prefix
   assert.match(analyst, /测试要点/, 'analyst persona 应产出测试要点')
@@ -307,7 +320,7 @@ test('批次 3 persona 契约：交接块 / 不提问 / 审核档位 / 返工四
   assert.match(orchestrator, /最多返工 1 轮/, '返工上限在 persona')
 })
 
-test('角色 persona 写明不可提交与自身工具边界', { skip }, () => {
+test('角色 persona 写明不可提交与自身工具边界', () => {
   const developer = pluginNamed('devflow-developer', '@deepseek-ai/dsh-persona').config.prefix
   assert.match(developer, /不要调用 devflow_commit/)
   assert.match(developer, /不要委派子 agent/)
@@ -323,7 +336,7 @@ test('角色 persona 写明不可提交与自身工具边界', { skip }, () => {
   for (const role of ROLES) assert.ok(orchestrator.includes(role), `orchestrator persona omits ${role}`)
 })
 
-test('批次 4 persona 契约：中断止损 / git 白名单 / 回填轮次与核对', { skip }, () => {
+test('批次 4 persona 契约：中断止损 / git 白名单 / 回填轮次与核对', () => {
   // 主控：interrupt 只允许在超预算 1.5 倍时使用，提前打断是白付
   const orchestrator = pluginNamed(ORCHESTRATOR, '@deepseek-ai/dsh-persona').config.prefix
   assert.match(orchestrator, /1\.5 倍/, 'liangshen persona 应写明超预算 1.5 倍才可 interrupt')
@@ -340,16 +353,6 @@ test('批次 4 persona 契约：中断止损 / git 白名单 / 回填轮次与�
 })
 
 test('主控 P4 等待审核与测试，跳过子卡不生成通过记录', () => {
-  assert.match(patchText, /P4 等审核和测试都结束再决定。测试失败或审核「需修改」/)
-  assert.match(patchText, /跳过：无需改动.*move-done.*不写执行结果/)
-})
-
-test('提交是可单独禁用的 Host 行，入口在包导出与发布清单中', { skip }, () => {
-  const commit = rows.find(row => row.id === 'devflow-commit')
-  assert.ok(commit)
-  assert.equal(commit.name, '@local/dsh-devflow/commit')
-  assert.equal(commit.disabled, false)
-  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.exports['./commit'], './commit-plugin.js')
-  assert.ok(pkg.files.includes('commit-plugin.js'))
+  assert.match(presetsText, /P4 等审核和测试都结束再决定。测试失败或审核「需修改」/)
+  assert.match(presetsText, /跳过：无需改动.*move-done.*不写执行结果/)
 })
