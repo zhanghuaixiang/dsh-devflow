@@ -2,12 +2,12 @@
 #
 # Three user-facing capabilities, one toggle each — three top-level rows:
 #
-#   1. 影响分析 — the `devflow` row (`@local/dsh-devflow`): impact_analyze and the
+#   1. 影响分析 — the `devflow` row (`@ics/dsh-devflow`): impact_analyze and the
 #      /devflow-review command, its prompt section and skill.
-#   2. 代码提交 — the `devflow-commit` row (`@local/dsh-devflow/commit`):
+#   2. 代码提交 — the `devflow-commit` row (`@ics/dsh-devflow/commit`):
 #      devflow_commit and its command/prompt/skill. Disable either of these two
 #      rows without disabling the other.
-#   3. 多 agent 协作 — the `devflow-team` row (`@local/dsh-devflow/team`): the
+#   3. 多 agent 协作 — the `devflow-team` row (`@ics/dsh-devflow/team`): the
 #      devflow_team / devflow_result tools, the /devflow-team command, the team
 #      prompt section and the two team skills. The same row also mounts the
 #      session-scoped delegation tool and registers the five role presets.
@@ -15,7 +15,7 @@
 # Every Loader row is a separate switch in the Settings plugin inventory, so the
 # capability is exactly the number of non-group rows here. The team row used to
 # be a `cordis:group` wrapper around the team tool row, the delegation row and
-# five `@local/dsh-devflow/preset/*` rows — but a group does not collapse its
+# five `@ics/dsh-devflow/preset/*` rows — but a group does not collapse its
 # children in the inventory (`dsh-host-plugin-inventory` skips only the group
 # container itself, then walks every nested entry), so that shape still showed
 # nine switches. The seven child rows are gone: the delegation tool and the five
@@ -46,12 +46,12 @@
 # but a role that mounts a shell row can still mutate the filesystem through it.
 - insert:
     - id: devflow
-      name: '@local/dsh-devflow'
+      name: '@ics/dsh-devflow'
       config:
         maxDepth: 3
 
     - id: devflow-commit
-      name: '@local/dsh-devflow/commit'
+      name: '@ics/dsh-devflow/commit'
       disabled: false
 
     # ── 能力 3/3：多 agent 协作（devflow_team + /devflow-team + 派发 + 4 个角色预设）
@@ -62,4 +62,4 @@
     # 同一条流水线的内部组成，任缺一个角色预设都会在建队前被 fail-closed 拒绝
     # （role-preset-missing），所以不该让用户逐个关闭。
     - id: devflow-team
-      name: '@local/dsh-devflow/team'
+      name: '@ics/dsh-devflow/team'

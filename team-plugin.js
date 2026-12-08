@@ -300,7 +300,7 @@ function boardResolver(ctx) {
 /**
  * Register the five DevFlow role presets programmatically.
  *
- * They used to be five `@local/dsh-devflow/preset/*` Loader rows, but every
+ * They used to be five `@ics/dsh-devflow/preset/*` Loader rows, but every
  * Loader row shows up as its own switch in the Settings plugin inventory, so
  * the bundle advertised nine switches for three user-facing capabilities. The
  * rows' only job was `ctx.agentPresets.register(config)` in their Service.init;

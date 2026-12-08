@@ -1,7 +1,6 @@
 {
-  "name": "@local/dsh-devflow",
-  "version": "0.10.4",
-  "private": true,
+  "name": "@ics/dsh-devflow",
+  "version": "0.10.5",
   "type": "module",
   "description": "DevFlow: analyze Git changes, generate test points, commit with conventional messages, run an agent team on the task board, and install the dsh-context bundle. Usage: /devflow-review; /devflow-commit feature|change|bugfix <id> [summary]; /devflow-team [P0-P4] <requirement>; /devflow-init.",
   "exports": {

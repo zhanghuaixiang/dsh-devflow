@@ -40,7 +40,7 @@ DSH 插件：调用一次 `impact_analyze`，直接返回**改动影响范围 + 
 | 代码提交（`devflow-commit`） | `devflow_commit` 工具、`/devflow-commit` 命令、提示与 skill | 不能提交；影响分析与多 agent 协作不受影响 |
 | 多 agent 协作（`devflow-team`） | `devflow_team` / `devflow_result` 工具、`/devflow-team` 命令、派发工具（`devflow_subagent`）与 5 个角色预设 | `/devflow-team` 不可用；影响分析与提交不受影响 |
 
-多 agent 协作是一个**单行插件开关**（`@local/dsh-devflow/team`）：这一行同时挂载团队工具、当前会话派发工具（`devflow_subagent`）与 5 个角色预设（定义在 `src/presets.js`，由 `team-plugin.js` 经 `ctx.agentPresets.register()` 程序化注册）。这些角色是同一条流水线的内部组成，任缺一个都会在建队前被 fail-closed 拒绝（`role-preset-missing`），所以不单独提供开关——关错一个只会把整条 `/devflow-team` 打死。
+多 agent 协作是一个**单行插件开关**（`@ics/dsh-devflow/team`）：这一行同时挂载团队工具、当前会话派发工具（`devflow_subagent`）与 5 个角色预设（定义在 `src/presets.js`，由 `team-plugin.js` 经 `ctx.agentPresets.register()` 程序化注册）。这些角色是同一条流水线的内部组成，任缺一个都会在建队前被 fail-closed 拒绝（`role-preset-missing`），所以不单独提供开关——关错一个只会把整条 `/devflow-team` 打死。
 
 ## 工具参数
 
@@ -129,7 +129,7 @@ DevFlow：风险 中｜变更 3 个文件｜影响 7 处｜测试点 4 条
 
 ## 提交
 
-提交功能由独立的 **devflow-commit** 插件行提供（`@local/dsh-devflow/commit`），默认开启。
+提交功能由独立的 **devflow-commit** 插件行提供（`@ics/dsh-devflow/commit`），默认开启。
 在 **Plugins / 插件设置** 中可单独启用或禁用该行；关闭后不注册提交工具、命令、系统提示与 skill，影响分析与多 agent 协作不受影响。
 主插件关闭时，提交插件仍可独立运行。也可在 profile patch 中按行覆盖（不要禁用整个 bundle）：
 
@@ -315,7 +315,7 @@ devflow_team({ commandToken, pipeline?, requirement?, rootTaskId?, resume?, titl
 ```yaml
 - insert:
     - id: devflow
-      name: '@local/dsh-devflow'
+      name: '@ics/dsh-devflow'
       config:
         maxDepth: 3
         base: HEAD
