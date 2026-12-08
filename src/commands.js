@@ -157,6 +157,27 @@ export function createReviewCommandHandler() {
 /** Bundles `/devflow-init` ensures: the context dashboard and the task board. */
 const INIT_TARGETS = ['dsh-context', 'dsh-taskboard']
 
+/**
+ * Known-compatible fallback pins per init target, tried in order when a bare
+ * registry name fails with `incompatible-version`. The host resolves a bare
+ * name to registry `latest` with no compatibility pre-filter (it downloads
+ * first, then rejects), so a freshly published target that raised its
+ * `engines.dsh` floor bricks `/devflow-init` on older runtimes. Each pin names
+ * a version whose `engines.dsh` covers every DSH this plugin's users can
+ * reasonably run (verified against the npm registry when the list was written):
+ * - dsh-context@0.90.1: `>=0.2.0-rc.2 || >=0.2.1-rc.2 || >=0.2.2-rc.1 || >=0.2.3-alpha.3`
+ *   (latest 0.91.x additionally demands `>=0.2.3-alpha.4` on one branch)
+ * - dsh-taskboard@0.10.0: no `engines.dsh` at all (the floor arrived in 0.10.1)
+ *
+ * `installBundle` accepts a full `name@version` spec (`parseInstallSpec`
+ * yields `{ kind: 'registry', name, range }` and pnpm pins exactly that), so a
+ * retry needs no extra host options.
+ */
+const INIT_FALLBACK_PINS = {
+  'dsh-context': ['0.90.1'],
+  'dsh-taskboard': ['0.10.0'],
+}
+
 /** Human-readable role of each init target, used in confirm cards and results. */
 const INIT_TARGET_ROLES = {
   'dsh-context': '上下文仪表盘',
@@ -367,15 +388,23 @@ export function createInitCommandHandler(services = {}) {
 
     // Sequential installs: each result is reported individually so one failure
     // does not hide the others, and an already-applied bundle is not re-run.
+    // A bare name that the host rejects with `incompatible-version` (registry
+    // `latest` demands a newer DSH runtime — there is no compatibility
+    // pre-filter, the download happens first) is retried once with each known-
+    // compatible pinned version from INIT_FALLBACK_PINS, so a freshly published
+    // target cannot brick `/devflow-init` on older runtimes.
     const outcomes = []
     let anyFailed = false
     for (const target of installList) {
+      const attempts = [target, ...(INIT_FALLBACK_PINS[target] ?? []).map(version => `${target}@${version}`)]
       let result
+      let attemptSpecs = []
       try {
-        // InstallBundleOptions has no signal; cancellation inside installBundle is
-        // driven by a requestId + cancelInstall, which this one-shot handler does
-        // not offer. An aborted command simply stops waiting on the result.
-        result = await pluginManager.installBundle(target)
+        for (const spec of attempts) {
+          attemptSpecs.push(spec)
+          result = await pluginManager.installBundle(spec)
+          if (result?.application !== 'failed' || result?.error?.code !== 'incompatible-version') break
+        }
       } catch (error) {
         anyFailed = true
         outcomes.push(`${initTargetLabel(target)}：安装失败：${error?.message ?? error}`)
@@ -387,12 +416,14 @@ export function createInitCommandHandler(services = {}) {
           const builds = Array.isArray(result.pendingBuilds) && result.pendingBuilds.length
             ? `；注意：以下包的构建脚本待批准（可在设置中批准）：${result.pendingBuilds.join('、')}`
             : ''
-          outcomes.push(`${initTargetLabel(target)}：安装完成${version}${builds}`)
+          const downgraded = attemptSpecs.length > 1 ? '（latest 与当前 DSH 不兼容，已自动降级到兼容版本）' : ''
+          outcomes.push(`${initTargetLabel(target)}：安装完成${version}${downgraded}${builds}`)
           break
         }
         case 'restart-required': {
           const reason = initRestartReasonText(result.restartReason)
-          outcomes.push(`${initTargetLabel(target)}：安装已保存，${reason}；重启后生效`)
+          const downgraded = attemptSpecs.length > 1 ? '（latest 与当前 DSH 不兼容，已自动降级到兼容版本）' : ''
+          outcomes.push(`${initTargetLabel(target)}：安装已保存，${reason}${downgraded}；重启后生效`)
           break
         }
         case 'cancelled':

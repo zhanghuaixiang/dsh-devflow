@@ -321,7 +321,7 @@ test('第二个目标失败：第一个仍逐条报告，整体为 error', async
   let count = 0
   const manager = fakeManager({ install: async spec => {
     count++
-    if (spec === 'dsh-taskboard') {
+    if (spec.startsWith('dsh-taskboard')) {
       return { changed: false, application: 'failed', stage: 'install', target: spec, error: { code: 'incompatible-version' } }
     }
     return { changed: true, application: 'applied', stage: 'install', target: spec, version: '0.91.0' }
@@ -331,5 +331,56 @@ test('第二个目标失败：第一个仍逐条报告，整体为 error', async
   assert.equal(result.kind, 'error')
   assert.match(result.text, /dsh-context.*安装完成/)
   assert.match(result.text, /任务看板.*不兼容/)
-  assert.equal(count, 2)
+  // Bare name + the fallback pin both fail for dsh-taskboard.
+  assert.equal(count, 3)
+})
+
+test('裸名 incompatible-version：自动降级到已知兼容 pinned 版本重试', async () => {
+  // 复现宿主机制：裸名安装解析 registry latest（可能要求更高的 DSH 运行时），
+  // 宿主先下载后校验，直接以 incompatible-version 拒绝。handler 应逐个尝试
+  // INIT_FALLBACK_PINS 中该目标的已知兼容版本。
+  const specs = []
+  const manager = fakeManager({ install: async spec => {
+    specs.push(spec)
+    if (spec === 'dsh-context') {
+      return { changed: false, application: 'failed', stage: 'install', target: spec, error: { code: 'incompatible-version' } }
+    }
+    return { changed: true, application: 'applied', stage: 'install', target: spec, version: spec.includes('@') ? spec.split('@')[1] : '0.91.1' }
+  } })
+  const handler = createInitCommandHandler({ pluginManager: manager, userQuestions: fakeAsk('是'), profileDir: null })
+  const result = await handler(invocation())
+  assert.equal(result.kind, 'success')
+  // dsh-context: bare name failed, then fell back to the pin; dsh-taskboard: bare name succeeded, no retry.
+  assert.deepEqual(specs, ['dsh-context', 'dsh-context@0.90.1', 'dsh-taskboard'])
+  assert.match(result.text, /上下文仪表盘.*安装完成.*0\.90\.1/)
+  assert.match(result.text, /已自动降级到兼容版本/)
+  assert.match(result.text, /任务看板.*安装完成/)
+})
+
+test('全部候选版本都不兼容：如实报告失败，不无限重试', async () => {
+  const specs = []
+  const manager = fakeManager({ install: async spec => {
+    specs.push(spec)
+    return { changed: false, application: 'failed', stage: 'install', target: spec, error: { code: 'incompatible-version' } }
+  } })
+  const handler = createInitCommandHandler({ pluginManager: manager, userQuestions: fakeAsk('是'), profileDir: null })
+  const result = await handler(invocation())
+  assert.equal(result.kind, 'error')
+  // dsh-context: bare + one pin; dsh-taskboard: bare + one pin — then stop.
+  assert.deepEqual(specs, ['dsh-context', 'dsh-context@0.90.1', 'dsh-taskboard', 'dsh-taskboard@0.10.0'])
+  assert.match(result.text, /不兼容/)
+  assert.equal(specs.length, 4)
+})
+
+test('其他失败码（如网络）不触发降级重试', async () => {
+  const specs = []
+  const manager = fakeManager({ install: async spec => {
+    specs.push(spec)
+    return { changed: false, application: 'failed', stage: 'install', target: spec, error: { code: 'operation-error' }, packageResult: { kind: 'network' } }
+  } })
+  const handler = createInitCommandHandler({ pluginManager: manager, userQuestions: fakeAsk('是'), profileDir: null })
+  const result = await handler(invocation())
+  assert.equal(result.kind, 'error')
+  assert.deepEqual(specs, ['dsh-context', 'dsh-taskboard'])
+  assert.match(result.text, /网络不可达/)
 })
