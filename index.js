@@ -91,7 +91,7 @@ export function apply(ctx, config = {}) {
   // Unknown-tool guard (batch 6): deny an unresolvable tool_call name in
   // `tools/pre-execute` with corrective feedback instead of letting it die at
   // dispatch as a bare `Error: unknown tool "..."`. Fail-open by construction.
-  // Registered here (the base `@ics/dsh-devflow` row) only, so the guard runs
+  // Registered here (the base `dsh-ics-devflow` row) only, so the guard runs
   // once per call instead of once per enabled capability row.
   registerUnknownToolGuard(ctx)
 

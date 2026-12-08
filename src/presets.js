@@ -1,7 +1,7 @@
 /**
  * DevFlow agent preset definitions.
  *
- * These five presets used to be declared as `@ics/dsh-devflow/preset/*` Loader
+ * These five presets used to be declared as `dsh-ics-devflow/preset/*` Loader
  * rows in cordis.patch.yml. Every Loader row is a separate switch in the
  * Settings plugin inventory, so those rows made the bundle show nine switches
  * instead of the three user-facing capabilities.

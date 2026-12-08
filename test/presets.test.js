@@ -76,7 +76,7 @@ const pluginNamed = (id, name) => pluginsOf(id).find(plugin => plugin.name === n
 test('patch 保留原有 devflow Host 行', { skip }, () => {
   const host = topRows.find(row => row.id === 'devflow')
   assert.ok(host, 'missing the `id: devflow` insert row')
-  assert.equal(host.name, '@ics/dsh-devflow')
+  assert.equal(host.name, 'dsh-ics-devflow')
   assert.equal(host.config.maxDepth, 3)
   assert.equal(patches.length, 1, 'the bundle patch is a single insert')
 })
@@ -92,7 +92,7 @@ test('顶层只有三条能力开关：影响分析 / 代码提交 / 多 agent �
 test('提交是可单独禁用的 Host 行，入口在包导出与发布清单中', { skip }, () => {
   const commit = topRows.find(row => row.id === 'devflow-commit')
   assert.ok(commit)
-  assert.equal(commit.name, '@ics/dsh-devflow/commit')
+  assert.equal(commit.name, 'dsh-ics-devflow/commit')
   assert.equal(commit.disabled, false)
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(pkg.exports['./commit'], './commit-plugin.js')
@@ -102,7 +102,7 @@ test('提交是可单独禁用的 Host 行，入口在包导出与发布清单�
 test('多 agent 协作是单行插件开关，中英文名与导出齐备', { skip }, () => {
   const team = topRows.find(row => row.id === 'devflow-team')
   assert.ok(team, 'missing the devflow-team capability row')
-  assert.equal(team.name, '@ics/dsh-devflow/team')
+  assert.equal(team.name, 'dsh-ics-devflow/team')
   assert.notEqual(team.group, true, 'the capability must be a single switch, not a group')
   assert.ok(!Array.isArray(team.config), 'a plain plugin row has no nested row list')
 
@@ -111,7 +111,7 @@ test('多 agent 协作是单行插件开关，中英文名与导出齐备', { sk
   assert.equal(pkg.exports['./team/locale/*.json'], './locale/team/*.json')
   assert.ok(pkg.files.includes('team-plugin.js'))
   assert.ok(pkg.files.includes('locale/team'))
-  const teamTitle = locale => JSON.parse(readFileSync(new URL(import.meta.resolve(`@ics/dsh-devflow/team/locale/${locale}.json`)), 'utf8')).meta.title
+  const teamTitle = locale => JSON.parse(readFileSync(new URL(import.meta.resolve(`dsh-ics-devflow/team/locale/${locale}.json`)), 'utf8')).meta.title
   assert.equal(teamTitle('zh'), 'DevFlow 多 Agent 协作')
   assert.match(teamTitle('en'), /^DevFlow \S/)
 })
@@ -122,7 +122,7 @@ test('派发与预设注册收进团队插件行，patch 不再有它们的行',
   assert.match(teamPluginText, /team-delegation\.js/, 'team-plugin 应承载派发能力')
   const rowNames = topRows.map(row => row.name)
   assert.ok(!rowNames.some(name => name?.includes('/preset/')), 'patch 不再有预设行')
-  assert.ok(!rowNames.includes('@ics/dsh-devflow/delegation'), 'patch 不再有派发行')
+  assert.ok(!rowNames.includes('dsh-ics-devflow/delegation'), 'patch 不再有派发行')
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   assert.ok(
     !Object.keys(pkg.exports).some(key => key.startsWith('./preset/')),
