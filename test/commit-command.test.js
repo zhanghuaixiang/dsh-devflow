@@ -156,16 +156,24 @@ test('注册唯一的 /devflow-commit 指令并注册四个工具', () => {
   assert.ok(tools.some(entry => entry.tool.name === 'devflow_commit'))
   assert.ok(tools.some(entry => entry.tool.name === 'devflow_team'))
   assert.ok(tools.some(entry => entry.tool.name === 'devflow_result'))
-  assert.equal(commands.length, 3)
+  assert.equal(commands.length, 4)
   assert.deepEqual(
     commands.map(command => command.name).sort(),
-    ['devflow-commit', 'devflow-review', 'devflow-team'],
+    ['devflow-commit', 'devflow-init', 'devflow-review', 'devflow-team'],
   )
   assert.ok(commands.some(command => command.name === 'devflow-review'))
   assert.ok(commands.some(command => command.name === 'devflow-team'))
+  assert.ok(commands.some(command => command.name === 'devflow-init'))
   const commit = commands.find(command => command.name === 'devflow-commit')
   assert.ok(commit)
   assert.match(commit.input.hint, /需求开发/)
+  // commands 服务校验 input.hint 非空：空字符串会让整行加载失败
+  // （diagnostic: command "…" input hint must not be empty），连带同行的
+  // 其他命令一起消失。所有命令的 hint 必须是非空字符串。
+  for (const command of commands) {
+    assert.equal(typeof command.input?.hint, 'string', `${command.name} 缺少 input.hint`)
+    assert.ok(command.input.hint.length > 0, `${command.name} 的 input.hint 不能为空`)
+  }
   // 批次 3（B9）：团队手册拆成判档（devflow-team）与派发（devflow-team-dispatch）两个 skill
   assert.deepEqual(skills.map(skill => skill.name).sort(), ['devflow-commit', 'devflow-review', 'devflow-team', 'devflow-team-dispatch'])
   assert.ok(skills.every(skill => skill.source === 'runtime'))
@@ -376,7 +384,7 @@ test('关闭独立提交插件不影响 impact/team，也不残留提交注册',
   applyTeam(context)
   applyCommit(context, { enabled: false })
   assert.deepEqual([...tools.keys()].sort(), ['devflow_result', 'devflow_team', 'impact_analyze'])
-  assert.deepEqual([...commands.keys()].sort(), ['devflow-review', 'devflow-team'])
+  assert.deepEqual([...commands.keys()].sort(), ['devflow-init', 'devflow-review', 'devflow-team'])
   assert.equal(skills.has('devflow-commit'), false)
   assert.equal(sections.has('devflow-commit'), false)
   assert.doesNotMatch(sections.get('devflow').text(), /devflow_commit/)

@@ -1,8 +1,9 @@
 import { createImpactTool } from './src/tool.js'
-import { createReviewCommandHandler } from './src/commands.js'
+import { createInitCommandHandler, createReviewCommandHandler } from './src/commands.js'
 import { resolveConfig } from './src/config.js'
 import { registerUnknownToolGuard } from './src/unknown-tool-guard.js'
 import { createRootResolver, presetOfAgent, ROLE_PRESETS } from './src/shared.js'
+import { withLosslessResult } from './src/lossless.js'
 
 export const name = 'devflow'
 export const inject = ['tools']
@@ -95,7 +96,9 @@ export function apply(ctx, config = {}) {
   registerUnknownToolGuard(ctx)
 
   const getRoot = createRootResolver(ctx)
-  ctx.tools.register(createImpactTool({ config: cfg, getRoot }))
+  // See src/lossless.js: applied here because the Host snapshots `execute()`'s
+  // return value before any post-execute seam can observe it.
+  ctx.tools.register(withLosslessResult(createImpactTool({ config: cfg, getRoot })))
 
   const commands = ctx.get('commands')
   commands?.register?.({
@@ -103,6 +106,23 @@ export function apply(ctx, config = {}) {
     description: '分析当前变更的影响范围与测试点：/devflow-review',
     input: { hint: '[文件或说明]' },
     handler: createReviewCommandHandler(),
+  })
+
+  // /devflow-init installs the `dsh-context` bundle through the Host's
+  // PluginManager service. Services are resolved lazily inside the handler so a
+  // manager loaded after this plugin still resolves; both reads fail soft, and
+  // the handler answers with a manual-install hint when either is absent.
+  commands?.register?.({
+    name: 'devflow-init',
+    description: '安装 DevFlow 配套插件（dsh-context 上下文仪表盘 + dsh-taskboard 任务看板；会先征求确认）：/devflow-init',
+    // The commands service validates `input.hint` as non-empty — an empty
+    // string fails the whole row at load ("input hint must not be empty"),
+    // which would also take down devflow-review registered on the same row.
+    input: { hint: '[安装 DevFlow 配套插件]' },
+    handler: createInitCommandHandler({
+      get pluginManager() { return ctx.get('pluginManager') },
+      get userQuestions() { return ctx.get('userQuestions') },
+    }),
   })
 
   // PROMPT_TEXT as a per-assembly callback (验证批次结论，§5-2): AssembleContext

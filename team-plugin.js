@@ -7,6 +7,7 @@ import { createCheckpointDelegationGuard, createStructuredOutcomeGuard, createTe
 import { createRootResolver, hideInRolePresets, presetOfAgent, ROLE_PRESETS } from './src/shared.js'
 import { PRESET_DEFINITIONS } from './src/presets.js'
 import { apply as applyDelegation, inject as delegationInject } from './src/team-delegation.js'
+import { withLosslessResult } from './src/lossless.js'
 
 export const name = 'devflow-team'
 export const inject = ['tools']
@@ -433,8 +434,12 @@ export function apply(ctx, config = {}) {
     resume: parsed.resume === true,
   }))
 
-  ctx.tools.register(createTeamResultTool({ getBoard, getRoot }), { when: hideInRolePresets(ctx) })
-  ctx.tools.register(teamAuth.protect(createTeamEntryTool({
+  // Both tool results go through `withLosslessResult` here rather than at every
+  // `return` inside the factories: the Host snapshots the value the instant
+  // `execute()` settles (before any post-execute seam), so this pre-register
+  // wrapper is the only single point that covers every return path.
+  ctx.tools.register(withLosslessResult(createTeamResultTool({ getBoard, getRoot })), { when: hideInRolePresets(ctx) })
+  ctx.tools.register(withLosslessResult(teamAuth.protect(createTeamEntryTool({
     getBoard,
     getRoot,
     getActivity: sessionId => {
@@ -454,7 +459,7 @@ export function apply(ctx, config = {}) {
         return undefined
       }
     },
-  })), { when: hideInRolePresets(ctx) })
+  }))), { when: hideInRolePresets(ctx) })
 
   const commands = ctx.get('commands')
   commands?.register?.({

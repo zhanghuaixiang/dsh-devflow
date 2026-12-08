@@ -3,6 +3,7 @@ import { createCommitCommandHandler } from './src/commands.js'
 import { resolveConfig } from './src/config.js'
 import { createRootResolver, hideInRolePresets } from './src/shared.js'
 import { createCommandAuth } from './src/command-auth.js'
+import { withLosslessResult } from './src/lossless.js'
 
 export const name = 'devflow-commit'
 export const inject = ['tools']
@@ -53,7 +54,9 @@ export function apply(ctx, config = {}) {
     return userQuestions.ask(request)
   }
   const auth = createCommandAuth('/devflow-commit', (args, parsed) => ({ ...args, ...parsed }))
-  ctx.tools.register(auth.protect(createCommitTool({ config: cfg, getRoot: createRootResolver(ctx), askUser })), { when: hideInRolePresets(ctx) })
+  // See src/lossless.js: the Host snapshots `execute()`'s value before any
+  // post-execute seam runs, so the guard has to sit on the definition itself.
+  ctx.tools.register(withLosslessResult(auth.protect(createCommitTool({ config: cfg, getRoot: createRootResolver(ctx), askUser }))), { when: hideInRolePresets(ctx) })
   const commands = ctx.get('commands')
   const command = {
     name: 'devflow_commit',

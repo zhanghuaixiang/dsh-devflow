@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { COMMIT_ID_PATTERN, COMMIT_TYPE_ALIASES, normalizeCommitType } from './changes/commit.js'
 
 const TYPE_LABELS = { feature: '需求开发', change: '需求修改', bugfix: '缺陷修复' }
@@ -150,5 +151,264 @@ export function createReviewCommandHandler() {
       return { kind: 'error', text: `DevFlow: 无法启动 Agent：${error?.message ?? error}` }
     }
     return { kind: 'success', text: '已请求 Agent 分析当前变更。' }
+  }
+}
+
+/** Bundles `/devflow-init` ensures: the context dashboard and the task board. */
+const INIT_TARGETS = ['dsh-context', 'dsh-taskboard']
+
+/** Human-readable role of each init target, used in confirm cards and results. */
+const INIT_TARGET_ROLES = {
+  'dsh-context': '上下文仪表盘',
+  'dsh-taskboard': '任务看板',
+}
+
+function initTargetLabel(target) {
+  const role = INIT_TARGET_ROLES[target]
+  return role ? `${target}（${role}）` : target
+}
+
+/**
+ * Targets the profile's `pnpm-workspace.yaml` already pins at exact versions —
+ * DSH include rows mount these bundles independently of profile dependencies,
+ * so `listBundles()` cannot see them and a bare-name install would resolve
+ * registry `latest`, which may require a newer DSH runtime than is running and
+ * abort the whole install with `incompatible-version`. A workspace-pinned
+ * target is already provided by its include row; installing it is neither
+ * needed nor meaningful, so it is reported and skipped before confirmation.
+ *
+ * `deps` injects `profileDir` and `readFile` for tests; production defaults to
+ * `DSH_PROFILE_DIR` + `fs.readFileSync`, and any failure means "not pinned".
+ */
+function workspacePinnedTargets(targets = INIT_TARGETS, { profileDir, readFile } = {}) {
+  const pinned = new Set()
+  if (!profileDir) return pinned
+  const read = readFile ?? (path => {
+    try { return readFileSync(path, 'utf8') } catch { return null }
+  })
+  let text
+  try { text = read(`${profileDir}/pnpm-workspace.yaml`) } catch { return pinned }
+  if (typeof text !== 'string') return pinned
+  for (const target of targets) {
+    // Include rows pin exact versions as `- 'name@x.y.z'` catalog entries.
+    if (new RegExp(`-\\s*['"]${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}@\\d`).test(text)) pinned.add(target)
+  }
+  return pinned
+}
+
+/** Parse `/devflow-init [note…]` — argument-free; stray text is kept as a note. */
+export function parseInitInvocation(raw) {
+  const input = String(raw ?? '').trim().replace(/^\/?devflow[_-]init\b/i, '').trim()
+  if (!input) return { note: '' }
+  return { note: input }
+}
+
+/** Chinese one-liner for a ManagementError code. */
+function initErrorText(error, packageResult) {
+  const code = String(error?.code ?? 'unknown')
+  const detail = error?.diagnostic ? `（${error.diagnostic}）` : ''
+  const log = packageResult?.logPath ? `日志：${packageResult.logPath}` : ''
+  const tail = [detail, log].filter(Boolean).join('，')
+  const suffix = tail ? `：${tail}` : ''
+  const MESSAGES = {
+    'invalid-spec': '安装规格无效',
+    'already-installed': '插件已安装（可在设置中管理）',
+    'ambiguous-install': '一次安装落入了多个包，已中止',
+    'not-bundle': '目标包不是 DSH 插件包，已中止',
+    'incompatible-version': '目标版本与当前 DSH 版本不兼容',
+    'unsupported-platform': '目标插件不支持当前平台',
+    'unexpected-package': '安装结果与预期不符，已回退',
+    'operation-error': '安装过程出现错误',
+    'management-required': '当前环境不允许管理插件',
+    unaddressable: '该目标不支持通过此途径管理',
+    'unknown-plugin': '未知插件',
+    'not-removable': '该插件不可移除',
+    'stop-profile': '需要先停止当前 profile',
+    'bundle-in-use': '插件正在使用中',
+    'stale-approval': '授权已过期，请重试',
+  }
+  const base = MESSAGES[code] ?? `安装失败（${code}）`
+  const kind = packageResult?.kind
+  const KIND_HINTS = {
+    'pnpm-missing': '未找到 pnpm，请确认 pnpm 已安装并在 PATH 中',
+    timeout: '安装超时',
+    'not-found': '包在源中不存在',
+    'no-matching-version': '没有匹配的版本',
+    network: '网络不可达',
+    'disk-full': '磁盘空间不足',
+    permission: '权限不足',
+    'build-blocked': '包的构建脚本被拦截（可在设置中批准后重试）',
+    integrity: '完整性校验失败',
+  }
+  const kindHint = KIND_HINTS[kind]
+  return kindHint ? `${base}：${kindHint}${suffix}` : `${base}${suffix}`
+}
+
+function initRestartReasonText(reason) {
+  const MESSAGES = {
+    'no-hmr': '当前环境不支持热更新',
+    'package-moved': '安装涉及包目录变更',
+    'host-module': '变更涉及宿主进程模块',
+    'unmanaged-plugin': '变更涉及托管外的插件',
+    'module-comparison': '已加载模块与磁盘不一致',
+  }
+  return MESSAGES[reason] ?? '需要重启后生效'
+}
+
+/**
+ * Handler for `/devflow-init`: install the DevFlow companion bundles
+ * (`dsh-context` and the task board) via the Host PluginManager, with explicit
+ * confirmation. Already-installed targets are skipped, so the command is
+ * idempotent; on a fresh profile it installs both in one confirmed pass.
+ *
+ * `services` is read through property access *inside* the handler, never
+ * destructured in the signature: index.js passes getters that resolve
+ * `ctx.get(...)` per read, and a signature destructure would capture the
+ * values once at registration time — when the PluginManager service may not
+ * be active yet — and stay `undefined` forever.
+ */
+export function createInitCommandHandler(services = {}) {
+  return async function handler(invocation) {
+    if (invocation.signal?.aborted) return { kind: 'error', text: 'DevFlow: 命令已取消' }
+    parseInitInvocation(invocation.rawInput)
+
+    const pluginManager = services.pluginManager
+    const userQuestions = services.userQuestions
+    if (!pluginManager || typeof pluginManager.installBundle !== 'function' || typeof pluginManager.listBundles !== 'function') {
+      return {
+        kind: 'error',
+        text: `DevFlow: 当前环境没有可用的插件管理服务，无法自动安装。请手动安装：设置 → 插件 → 添加 ${INIT_TARGETS.join('、')}。`,
+      }
+    }
+
+    // Per-target pre-check: installed+enabled targets are skipped, installed-but-
+    // disabled ones are reported (enabling is a settings action, not an install),
+    // workspace-pinned ones are mounted by include rows (installing the registry
+    // latest could demand a newer DSH runtime and abort), and only the remainder
+    // goes to confirmation. A failing pre-check for one target keeps it in the
+    // install list — installBundle reports authoritatively.
+    const pinned = workspacePinnedTargets(INIT_TARGETS, {
+      // `null` is a meaningful override ("no profile dir"); only undefined falls
+      // through to the process environment, so tests can pin the behavior.
+      profileDir: services.profileDir !== undefined ? services.profileDir : process.env?.DSH_PROFILE_DIR,
+      readFile: services.readProfileFile,
+    })
+    const pending = new Set(INIT_TARGETS)
+    const disabledInstalled = []
+    const includeMounted = []
+    for (const target of pinned) {
+      pending.delete(target)
+      includeMounted.push(target)
+    }
+    try {
+      const bundles = await pluginManager.listBundles()
+      const byName = new Map((Array.isArray(bundles) ? bundles : []).map(bundle => [bundle?.name, bundle]))
+      for (const target of INIT_TARGETS) {
+        const existing = byName.get(target)
+        if (existing?.installed && existing.enabled) pending.delete(target)
+        if (existing?.installed && !existing.enabled) {
+          pending.delete(target)
+          disabledInstalled.push(target)
+        }
+      }
+    } catch {
+      // listBundles is only a pre-check; absence from the list means "not installed".
+      // A failing pre-check should not block installation, so fall through.
+    }
+
+    if (pending.size === 0) {
+      const notes = [
+        includeMounted.length ? `已由 DSH 内置目录挂载（随 DSH 版本走，无需安装）：${includeMounted.map(initTargetLabel).join('、')}` : '',
+        disabledInstalled.length ? `另有已安装但未启用的插件：${disabledInstalled.map(initTargetLabel).join('、')}（请在 设置 → 插件 中启用）` : '',
+      ].filter(Boolean).join('；')
+      return { kind: 'success', text: `DevFlow: 所需插件均已就绪，无需安装${notes ? `。${notes}` : ''}。` }
+    }
+    if (disabledInstalled.length) {
+      // Targets that only need enabling are named on the confirm card's detail
+      // text below; installing the remaining ones still proceeds.
+    }
+    const includeNote = includeMounted.length
+      ? `（另：${includeMounted.map(initTargetLabel).join('、')} 已由 DSH 内置目录挂载，随 DSH 版本更新，无需也不应通过 registry 安装）`
+      : ''
+
+    const installList = [...pending]
+    const installNote = disabledInstalled.length
+      ? `（另：${disabledInstalled.map(initTargetLabel).join('、')} 已安装但未启用，请在 设置 → 插件 中启用，本次不重复安装）`
+      : ''
+
+    if (typeof userQuestions?.ask !== 'function') {
+      return { kind: 'error', text: 'DevFlow: 确认窗口不可用，本次不安装。' }
+    }
+
+    let answer
+    try {
+      answer = await userQuestions.ask({
+        questions: [{
+          id: 'confirm-init',
+          header: '安装确认',
+          question: `确认安装插件 ${installList.map(initTargetLabel).join('、')}？`,
+          detail: `将安装到当前 profile（会修改 profile 的 package.json 并运行 pnpm），安装后可能需要重启生效。${installNote}${includeNote}`,
+          options: [
+            { label: '是', description: `安装 ${installList.join('、')}` },
+            { label: '否', description: '取消，不安装' },
+          ],
+          multiSelect: false,
+        }],
+        agent: invocation.agent,
+        signal: invocation.signal,
+      })
+    } catch (error) {
+      return { kind: 'error', text: `DevFlow: 无法弹出确认窗口，本次不安装（${error?.message ?? error}）` }
+    }
+    const selected = answer?.answers?.find(item => item.id === 'confirm-init')?.selected?.[0]
+    if (selected?.trim() !== '是') {
+      return { kind: 'success', text: 'DevFlow: 已取消，未安装任何插件。' }
+    }
+
+    // Sequential installs: each result is reported individually so one failure
+    // does not hide the others, and an already-applied bundle is not re-run.
+    const outcomes = []
+    let anyFailed = false
+    for (const target of installList) {
+      let result
+      try {
+        // InstallBundleOptions has no signal; cancellation inside installBundle is
+        // driven by a requestId + cancelInstall, which this one-shot handler does
+        // not offer. An aborted command simply stops waiting on the result.
+        result = await pluginManager.installBundle(target)
+      } catch (error) {
+        anyFailed = true
+        outcomes.push(`${initTargetLabel(target)}：安装失败：${error?.message ?? error}`)
+        continue
+      }
+      switch (result?.application) {
+        case 'applied': {
+          const version = result.version ? `（版本 ${result.version}）` : ''
+          const builds = Array.isArray(result.pendingBuilds) && result.pendingBuilds.length
+            ? `；注意：以下包的构建脚本待批准（可在设置中批准）：${result.pendingBuilds.join('、')}`
+            : ''
+          outcomes.push(`${initTargetLabel(target)}：安装完成${version}${builds}`)
+          break
+        }
+        case 'restart-required': {
+          const reason = initRestartReasonText(result.restartReason)
+          outcomes.push(`${initTargetLabel(target)}：安装已保存，${reason}；重启后生效`)
+          break
+        }
+        case 'cancelled':
+          outcomes.push(`${initTargetLabel(target)}：安装已取消，变更已回退`)
+          break
+        case 'overridden':
+          anyFailed = true
+          outcomes.push(`${initTargetLabel(target)}：安装已保存，但当前会话未应用（可能被其他配置覆盖）；重启后检查插件状态`)
+          break
+        case 'failed':
+        default:
+          anyFailed = true
+          outcomes.push(`${initTargetLabel(target)}：${initErrorText(result?.error, result?.packageResult)}`)
+      }
+    }
+
+    return { kind: anyFailed ? 'error' : 'success', text: `DevFlow: ${outcomes.join('；')}。` }
   }
 }

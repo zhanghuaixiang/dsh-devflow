@@ -21,9 +21,12 @@ DSH 插件：调用一次 `impact_analyze`，直接返回**改动影响范围 + 
 /devflow-commit 需求变更 BASE3.1.1
 /devflow-commit feature BASE3.2.1
 /devflow-commit feature BASE3.2.1 新增分页
+/devflow-init
 ```
 
 `/devflow-review` 让 Agent 分析当前 Git 变更的影响范围与测试点；`/devflow-team` 显式发起多 agent 协作（可带 P0–P4 档位，省略时 Agent 先判档），把「判档 → 调用 `devflow_team`」的提示注入当前会话；`/devflow-commit` 解析提交类型与需求编号，把“总结变更 → 调用 `devflow_commit`”的提示注入当前会话。Agent 先总结改动要点，再调用工具；**仍然会弹出【是】【否】确认**，选【是】才提交。
+
+`/devflow-init` 通过宿主 PluginManager 安装 DevFlow 配套插件：`dsh-context`（上下文仪表盘）与 `dsh-taskboard`（任务看板，`/devflow-team` 的看板记录依赖它）。命令处理器会先逐个预检查已装/已启用状态——已装且已启用的跳过（幂等，可重复执行）；由 DSH 内置目录（profile `pnpm-workspace.yaml` 固定目录，include 行）挂载的包也会跳过——它们随 DSH 版本走，registry latest 可能要求更高的 DSH 版本，装了只会以 `incompatible-version` 失败；只把真正缺的目标放进清单。再弹出【是】【否】确认卡——**选【是】才安装**，确认窗口不可用时视为拒绝，绝不静默安装。多个目标逐个安装、逐条汇报结果，一个失败不影响其余目标的报告。安装失败时按 `ManagementError.code` 与 `packageResult.kind` 给出中文说明（如 `pnpm-missing` → 未找到 pnpm、`incompatible-version` → 与当前 DSH 版本不兼容），失败或取消的安装会回退 profile 的 `package.json` 与 `pnpm-lock.yaml`。
 
 不发送 `/devflow-team` 时，直接给需求 Agent 会在**本会话直接完成**，不会自动建卡——多 agent 协作每多一段就多一次冷启动会话，耗时与开销都会翻倍，所以只在显式要求时才走。
 
@@ -338,6 +341,7 @@ node src/cli.js --root .                       # 读取 Git 变更
 - Vue 2 的 mixins / filters / `registerModule`、webpack 函数式配置不求解；
 - 测试点由规则 + 证据生成，不是 LLM 语义推断；不执行测试、不证明代码正确；
 - 提交工具不自动解决冲突，保留现场由 Agent/开发者处理；
+- `/devflow-init` 是 profile 级安装（改 profile 的 `package.json`），不是 workspace 依赖；需要 pnpm 在 PATH 中；失败或取消会回退 profile 清单，已下载的包文件可能残留；无热更新环境（`no-hmr`）安装后需重启生效；普通聊天提及“安装插件”不会触发，只有显式发送 `/devflow-init` 才会；
 - 不输出完整报告、不落盘。
 
 ## 文档

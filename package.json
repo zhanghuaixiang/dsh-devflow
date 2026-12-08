@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-devflow",
-  "version": "0.10.1",
+  "version": "0.10.3",
   "private": true,
   "type": "module",
-  "description": "DevFlow: analyze Git changes, generate test points, commit with conventional messages, and run an agent team on the task board. Usage: /devflow-review; /devflow-commit feature|change|bugfix <id> [summary]; /devflow-team [P0-P4] <requirement>.",
+  "description": "DevFlow: analyze Git changes, generate test points, commit with conventional messages, run an agent team on the task board, and install the dsh-context bundle. Usage: /devflow-review; /devflow-commit feature|change|bugfix <id> [summary]; /devflow-team [P0-P4] <requirement>; /devflow-init.",
   "exports": {
     ".": "./index.js",
     "./tool": "./src/tool.js",
@@ -26,7 +26,7 @@
     "docs"
   ],
   "scripts": {
-    "test": "node --test test/analyze.test.js test/vue2.test.js test/git.test.js test/report.test.js test/commit.test.js test/commit-tool.test.js test/commit-command.test.js test/presets.test.js test/team.test.js test/board-entry.test.js test/team-session.test.js test/team-result.test.js test/team-resume.test.js test/unknown-tool-guard.test.js test/team-plugin-guards.test.js",
+    "test": "node --test test/analyze.test.js test/vue2.test.js test/git.test.js test/report.test.js test/commit.test.js test/commit-tool.test.js test/commit-command.test.js test/init-command.test.js test/presets.test.js test/team.test.js test/board-entry.test.js test/team-session.test.js test/team-result.test.js test/team-resume.test.js test/unknown-tool-guard.test.js test/team-plugin-guards.test.js test/lossless.test.js",
     "cli": "node src/cli.js"
   },
   "peerDependencies": {
