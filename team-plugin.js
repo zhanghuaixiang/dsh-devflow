@@ -352,13 +352,24 @@ function registerPresets(ctx) {
  * were: one switch per row. Its `apply` is imported directly and injected with
  * the services it declares, which is exactly what its former row did — so the
  * dispatch tool still only becomes available once those services exist.
+ *
+ * Failure policy (lesson from the silent-dispatch outage): `applyDelegation`
+ * is async, so a bare try/catch around `ctx.inject` never sees its rejection —
+ * the mount "succeeded" while the tool never registered, and /devflow-team
+ * degraded to `delegation-unavailable` with no trace. Any rejection is now
+ * logged verbatim (the reason travels with the failure) and re-thrown inside
+ * the injected scope so cordis records the row as errored instead of healthy.
  */
 function mountDelegation(ctx) {
   if (typeof ctx.inject !== 'function') return
   try {
-    ctx.inject(delegationInject, scope => applyDelegation(scope))
-  } catch {
-    // no injectable scope: /devflow-team 会如实报告缺少派发能力
+    ctx.inject(delegationInject, scope => applyDelegation(scope).catch(error => {
+      scope.logger?.error?.(`devflow-delegation 挂载失败：${error?.stack ?? error}`)
+      throw error
+    }))
+  } catch (error) {
+    // no injectable scope / synchronous wiring failure: same visibility
+    ctx.logger?.error?.(`devflow-delegation 注入失败：${error?.stack ?? error}`)
   }
 }
 

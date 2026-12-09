@@ -551,9 +551,9 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
       }
       if (roles.length && args.start !== false && getDelegation) {
         try {
-          if (!getDelegation(exec)) return failed('delegation-unavailable', '当前会话派发入口不可用，请启用 DevFlow 会话协作入口并重载插件。')
-        } catch {
-          return failed('delegation-unavailable', '无法确认当前会话派发能力，请重载插件后重试。')
+          if (!getDelegation(exec)) return failed('delegation-unavailable', '当前会话派发入口不可用：devflow_subagent 工具未注册（多半是 devflow-team 行挂载失败，启动日志里应有 devflow-delegation 挂载失败的具体原因）。请重载插件。')
+        } catch (error) {
+          return failed('delegation-unavailable', `无法确认当前会话派发能力：${error?.message ?? error}。请重载插件后重试。`)
         }
       }
       try {

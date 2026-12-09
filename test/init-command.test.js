@@ -64,7 +64,7 @@ test('services 必须在 handler 执行时读取，注册时的 undefined 不能
   // 时读一次并把 undefined 固化，之后永远走「没有插件管理服务」分支。
   const manager = fakeManager({ bundles: [
     { name: 'dsh-context', installed: true, enabled: true },
-    { name: 'dsh-taskboard', installed: true, enabled: true },
+    { name: '@linxin666/dsh-client-ui-task-board', installed: true, enabled: true },
   ] })
   const ask = fakeAsk()
   let reads = 0
@@ -83,7 +83,7 @@ test('services 必须在 handler 执行时读取，注册时的 undefined 不能
 test('已安装并启用：直接返回成功，不弹确认不重装', async () => {
   const manager = fakeManager({ bundles: [
     { name: 'dsh-context', installed: true, enabled: true },
-    { name: 'dsh-taskboard', installed: true, enabled: true },
+    { name: '@linxin666/dsh-client-ui-task-board', installed: true, enabled: true },
   ] })
   const ask = fakeAsk()
   const handler = createInitCommandHandler({ pluginManager: manager, userQuestions: ask })
@@ -97,7 +97,7 @@ test('已安装并启用：直接返回成功，不弹确认不重装', async ()
 test('已安装但未启用：提示去设置启用，不重装', async () => {
   const manager = fakeManager({ bundles: [
     { name: 'dsh-context', installed: true, enabled: false },
-    { name: 'dsh-taskboard', installed: true, enabled: true },
+    { name: '@linxin666/dsh-client-ui-task-board', installed: true, enabled: true },
   ] })
   const ask = fakeAsk()
   const handler = createInitCommandHandler({ pluginManager: manager, userQuestions: ask })
@@ -118,14 +118,14 @@ test('部分已装：只装缺的那个，确认卡列出安装清单', async ()
   const result = await handler(invocation())
   assert.equal(result.kind, 'success')
   assert.equal(manager.calls.installBundle, 1)
-  assert.equal(manager.installedSpecs[0], 'dsh-taskboard')
+  assert.equal(manager.installedSpecs[0], '@linxin666/dsh-client-ui-task-board')
   assert.match(ask.requests[0].questions[0].question, /任务看板/)
 })
 
 test('部分已装但另一个未启用：不安装，结果里带启用提示', async () => {
   const manager = fakeManager({ bundles: [
     { name: 'dsh-context', installed: true, enabled: true },
-    { name: 'dsh-taskboard', installed: true, enabled: false },
+    { name: '@linxin666/dsh-client-ui-task-board', installed: true, enabled: false },
   ] })
   const ask = fakeAsk('是')
   const handler = createInitCommandHandler({ pluginManager: manager, userQuestions: ask, profileDir: null })
@@ -146,7 +146,7 @@ test('workspace 已固定的目标：视为 include 挂载，跳过安装并说�
   // DSH 版本），整次安装以 incompatible-version 失败。固定行即视为已就绪。
   const workspaceYaml = [
     'catalog:',
-    "  - 'dsh-taskboard@0.4.20'",
+    "  - '@linxin666/dsh-client-ui-task-board@0.4.20'",
     "  - '@linxin666/dsh-agents@0.4.20'",
   ].join('\n')
   const manager = fakeManager({ bundles: [{ name: 'dsh-context', installed: true, enabled: true }] })
@@ -167,7 +167,7 @@ test('workspace 已固定的目标：视为 include 挂载，跳过安装并说�
 })
 
 test('workspace 固定但另一个目标缺失：只装缺的，确认卡说明挂载项', async () => {
-  const workspaceYaml = "  - 'dsh-taskboard@0.4.20'\n"
+  const workspaceYaml = "  - '@linxin666/dsh-client-ui-task-board@0.4.20'\n"
   const manager = fakeManager({ bundles: [] })
   const ask = fakeAsk('是')
   const handler = createInitCommandHandler({
@@ -209,7 +209,7 @@ test('listBundles 预检失败不阻塞安装流程', async () => {
   assert.equal(result.kind, 'success')
   assert.match(result.text, /安装完成/)
   assert.equal(calls.installBundle, 2)
-  assert.deepEqual(specs, ['dsh-context', 'dsh-taskboard'])
+  assert.deepEqual(specs, ['dsh-context', '@linxin666/dsh-client-ui-task-board'])
 })
 
 test('未安装：弹确认，选【否】则不安装', async () => {
@@ -253,7 +253,7 @@ test('确认后安装成功：逐个安装并返回版本与 pendingBuilds 提�
   assert.match(ask.requests[0].questions[0].question, /任务看板/)
   assert.equal(ask.requests[0].agent.id, 'lead')
   assert.equal(manager.calls.installBundle, 2)
-  assert.deepEqual(manager.installedSpecs, ['dsh-context', 'dsh-taskboard'])
+  assert.deepEqual(manager.installedSpecs, ['dsh-context', '@linxin666/dsh-client-ui-task-board'])
 
   const manager2 = fakeManager({ install: async () => ({ changed: true, application: 'applied', stage: 'install', target: 'dsh-context', pendingBuilds: ['esbuild'] }) })
   const handler2 = createInitCommandHandler({ pluginManager: manager2, userQuestions: fakeAsk('是'), profileDir: null })
@@ -321,7 +321,7 @@ test('第二个目标失败：第一个仍逐条报告，整体为 error', async
   let count = 0
   const manager = fakeManager({ install: async spec => {
     count++
-    if (spec.startsWith('dsh-taskboard')) {
+    if (spec.startsWith('@linxin666/dsh-client-ui-task-board')) {
       return { changed: false, application: 'failed', stage: 'install', target: spec, error: { code: 'incompatible-version' } }
     }
     return { changed: true, application: 'applied', stage: 'install', target: spec, version: '0.91.0' }
@@ -331,8 +331,8 @@ test('第二个目标失败：第一个仍逐条报告，整体为 error', async
   assert.equal(result.kind, 'error')
   assert.match(result.text, /dsh-context.*安装完成/)
   assert.match(result.text, /任务看板.*不兼容/)
-  // Bare name + the fallback pin both fail for dsh-taskboard.
-  assert.equal(count, 3)
+  // Bare name + both fallback pins fail for the task board.
+  assert.equal(count, 4)
 })
 
 test('裸名 incompatible-version：自动降级到已知兼容 pinned 版本重试', async () => {
@@ -350,11 +350,36 @@ test('裸名 incompatible-version：自动降级到已知兼容 pinned 版本重
   const handler = createInitCommandHandler({ pluginManager: manager, userQuestions: fakeAsk('是'), profileDir: null })
   const result = await handler(invocation())
   assert.equal(result.kind, 'success')
-  // dsh-context: bare name failed, then fell back to the pin; dsh-taskboard: bare name succeeded, no retry.
-  assert.deepEqual(specs, ['dsh-context', 'dsh-context@0.90.1', 'dsh-taskboard'])
+  // dsh-context: bare name failed, then fell back to the pin; task board: bare name succeeded, no retry.
+  assert.deepEqual(specs, ['dsh-context', 'dsh-context@0.90.1', '@linxin666/dsh-client-ui-task-board'])
   assert.match(result.text, /上下文仪表盘.*安装完成.*0\.90\.1/)
   assert.match(result.text, /已自动降级到兼容版本/)
   assert.match(result.text, /任务看板.*安装完成/)
+})
+
+test('看板第一个 pin 不兼容：继续尝试第二个 pin（老 DSH 降级链）', async () => {
+  // 复现新机器场景：registry latest 要求 0.2.3-alpha.4，0.4.20 覆盖
+  // 0.2.2-rc.3，但宿主是 0.2.1-rc.3 时只有 0.4.14 兼容，重试循环应走完两个 pin。
+  const specs = []
+  const manager = fakeManager({ install: async spec => {
+    specs.push(spec)
+    if (spec === '@linxin666/dsh-client-ui-task-board' || spec.endsWith('@0.4.20')) {
+      return { changed: false, application: 'failed', stage: 'install', target: spec, error: { code: 'incompatible-version' } }
+    }
+    return { changed: true, application: 'applied', stage: 'install', target: spec, version: spec.includes('@') ? spec.split('@').pop() : '0.4.24' }
+  } })
+  const handler = createInitCommandHandler({ pluginManager: manager, userQuestions: fakeAsk('是'), profileDir: null })
+  const result = await handler(invocation())
+  assert.equal(result.kind, 'success')
+  // dsh-context installs first (bare name succeeds); the board then walks its pin chain.
+  assert.deepEqual(specs, [
+    'dsh-context',
+    '@linxin666/dsh-client-ui-task-board',
+    '@linxin666/dsh-client-ui-task-board@0.4.20',
+    '@linxin666/dsh-client-ui-task-board@0.4.14',
+  ])
+  assert.match(result.text, /任务看板.*安装完成.*0\.4\.14/)
+  assert.match(result.text, /已自动降级到兼容版本/)
 })
 
 test('全部候选版本都不兼容：如实报告失败，不无限重试', async () => {
@@ -366,10 +391,16 @@ test('全部候选版本都不兼容：如实报告失败，不无限重试', as
   const handler = createInitCommandHandler({ pluginManager: manager, userQuestions: fakeAsk('是'), profileDir: null })
   const result = await handler(invocation())
   assert.equal(result.kind, 'error')
-  // dsh-context: bare + one pin; dsh-taskboard: bare + one pin — then stop.
-  assert.deepEqual(specs, ['dsh-context', 'dsh-context@0.90.1', 'dsh-taskboard', 'dsh-taskboard@0.10.0'])
+  // dsh-context: bare + one pin; task board: bare + two pins — then stop.
+  assert.deepEqual(specs, [
+    'dsh-context',
+    'dsh-context@0.90.1',
+    '@linxin666/dsh-client-ui-task-board',
+    '@linxin666/dsh-client-ui-task-board@0.4.20',
+    '@linxin666/dsh-client-ui-task-board@0.4.14',
+  ])
   assert.match(result.text, /不兼容/)
-  assert.equal(specs.length, 4)
+  assert.equal(specs.length, 5)
 })
 
 test('其他失败码（如网络）不触发降级重试', async () => {
@@ -381,6 +412,6 @@ test('其他失败码（如网络）不触发降级重试', async () => {
   const handler = createInitCommandHandler({ pluginManager: manager, userQuestions: fakeAsk('是'), profileDir: null })
   const result = await handler(invocation())
   assert.equal(result.kind, 'error')
-  assert.deepEqual(specs, ['dsh-context', 'dsh-taskboard'])
+  assert.deepEqual(specs, ['dsh-context', '@linxin666/dsh-client-ui-task-board'])
   assert.match(result.text, /网络不可达/)
 })

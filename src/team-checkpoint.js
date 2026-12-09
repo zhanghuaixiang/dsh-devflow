@@ -102,13 +102,21 @@ export function reserveCheckpointStage(board, rootTaskId, sessionId, role) {
   return { taskId, name, round, codeVersion: checkpoint.codeVersion }
 }
 
+/**
+ * Close a dispatch attempt: `true` -> the child is live (`running`),
+ * `false` -> the host rolled the activation back so nothing exists and the
+ * stage returns to `pending` for a clean retry, `'uncertain'` -> the child may
+ * exist under an unexpected identity and must not be auto-retried.
+ */
 export function finishCheckpointDispatch(board, rootTaskId, sessionId, reservation, succeeded) {
   const checkpoint = checkpointOf(board.snapshot().tasks?.find(task => task.id === rootTaskId))
   const stage = checkpoint?.stages[reservation.taskId]
   if (checkpoint?.ownerSessionId !== sessionId || stage?.subagentName !== reservation.name || stage.status !== 'starting') {
     throw new Error('派发期间检查点归属已变化，请核对现有子 Agent，禁止重派。')
   }
-  stage.status = succeeded ? 'running' : 'uncertain'
+  const next = succeeded === true ? 'running' : succeeded === 'uncertain' ? 'uncertain' : 'pending'
+  stage.status = next
+  if (next === 'pending') { stage.subagentName = ''; stage.subagentOwnerSessionId = undefined }
   return writeCheckpoint(board, rootTaskId, checkpoint, sessionId)
 }
 

@@ -132,13 +132,15 @@ test('已停子 Agent 的结果未回填时先取回结果，未知状态绝不�
   await assert.rejects(f.delegate('developer'), /不能重复派发/)
 })
 
-test('原生派发可能已启动后抛错时保存 uncertain，不能直接重试', async () => {
+test('自实现派发抛错时宿主已回滚，阶段回到 pending 可安全重试', async () => {
+  // Host startActivation contract: every failure disposes the handle and rolls
+  // the activation back, so a synchronous throw means no child exists.
   const f = await fixture()
   f.setNative(async () => { throw new Error('Delivery failed after start') })
   await assert.rejects(f.delegate('developer'), /Delivery failed/)
-  assert.equal(Object.values(f.cp().stages)[0].status, 'uncertain')
-  await assert.rejects(f.delegate('developer'), /不能重复派发/)
-  assert.equal(f.nativeCalls(), 1)
+  assert.equal(Object.values(f.cp().stages)[0].status, 'pending')
+  await assert.rejects(f.delegate('developer'), /Delivery failed/)
+  assert.equal(f.nativeCalls(), 2)
 })
 
 test('派发前写入失败则原生调用次数为零', async () => {

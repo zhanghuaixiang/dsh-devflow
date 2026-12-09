@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { createCommitCommandHandler, createReviewCommandHandler, createTeamCommandHandler, parseCommitInvocation, parseTeamInvocation } from '../src/commands.js'
+import { createCommitCommandHandler, collectGitChanges, createReviewCommandHandler, createTeamCommandHandler, formatChangeListHint, parseCommitInvocation, parseTeamInvocation } from '../src/commands.js'
 import { formatCommitMessage } from '../src/changes/commit.js'
 import { apply as applyMain } from '../index.js'
 import { apply as applyCommit } from '../commit-plugin.js'
@@ -103,6 +103,116 @@ test('handler 解析失败时不启动 Agent', async () => {
   })
   assert.equal(result.kind, 'error')
   assert.equal(called, false)
+})
+
+test('缺编号时回复附带 Git 变更清单辅助选编号', async () => {
+  const messages = []
+  const collectChanges = async () => ({
+    changes: [
+      { path: 'src/commands.js', changeType: 'modified' },
+      { path: 'test/commit-command.test.js', changeType: 'modified' },
+      { path: 'src/new-file.js', changeType: 'added' },
+      { path: 'src/old-file.js', changeType: 'deleted' },
+    ],
+    note: null,
+  })
+  const result = await createCommitCommandHandler(undefined, { collectChanges })({
+    rawInput: 'feature',
+    agent: { steer: message => messages.push(message) },
+  })
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /缺少需求编号/)
+  assert.match(result.text, /当前 Git 变更（4 个文件）/)
+  assert.match(result.text, /- src\/commands\.js（修改）/)
+  assert.match(result.text, /- src\/new-file\.js（新增）/)
+  assert.match(result.text, /- src\/old-file\.js（删除）/)
+  // 清单只是回复辅助，不注入 Agent 提示
+  assert.equal(messages.length, 0)
+})
+
+test('无参数发送命令时同样附上变更清单', async () => {
+  const collectChanges = async () => ({ changes: [{ path: 'README.md', changeType: 'modified' }], note: null })
+  const result = await createCommitCommandHandler(undefined, { collectChanges })({
+    rawInput: '/devflow-commit',
+    agent: { steer: () => {} },
+  })
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /用法/)
+  assert.match(result.text, /- README\.md（修改）/)
+})
+
+test('工作区没有变更时提示无可提交变更', async () => {
+  const collectChanges = async () => ({ changes: [], note: null })
+  for (const rawInput of ['feature', '/devflow-commit']) {
+    const result = await createCommitCommandHandler(undefined, { collectChanges })({
+      rawInput,
+      agent: { steer: () => {} },
+    })
+    assert.equal(result.kind, 'error')
+    assert.match(result.text, /当前工作区无可提交变更/)
+    assert.doesNotMatch(result.text, /当前 Git 变更（\d+ 个文件）/)
+  }
+})
+
+test('变更清单读取失败时不阻断命令，也不编造清单', async () => {
+  const collectChanges = async () => ({ changes: null, note: 'not a git repository' })
+  const result = await createCommitCommandHandler(undefined, { collectChanges })({
+    rawInput: 'feature',
+    agent: { steer: () => {} },
+  })
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /缺少需求编号/)
+  assert.match(result.text, /not a git repository/)
+})
+
+test('提供了编号时不再附变更清单', async () => {
+  const collectChanges = async () => ({ changes: [{ path: 'src/a.js', changeType: 'modified' }], note: null })
+  const result = await createCommitCommandHandler(undefined, { collectChanges })({
+    rawInput: 'feature BASE3.2.1',
+    agent: { steer: () => {} },
+  })
+  assert.equal(result.kind, 'success')
+  assert.doesNotMatch(result.text ?? '', /当前 Git 变更/)
+})
+
+test('formatChangeListHint 超过上限时截断并注明剩余数量', () => {
+  const changes = Array.from({ length: 25 }, (_, i) => ({ path: `f${i}.js`, changeType: 'modified' }))
+  const hint = formatChangeListHint({ changes })
+  assert.match(hint, /当前 Git 变更（25 个文件）/)
+  assert.match(hint, /（另 5 个未列出）/)
+  assert.equal((hint.match(/^- /gm) ?? []).length, 20)
+})
+
+test('formatChangeListHint 无法读取变更时只给说明不给清单', () => {
+  assert.equal(formatChangeListHint({ changes: null }), null)
+  assert.equal(formatChangeListHint({ changes: null, note: 'git 不可用' }), '（变更清单：git 不可用）')
+})
+
+test('collectGitChanges 解析 git status --porcelain -z 输出', async () => {
+  const statusZ = [
+    ' M src/commands.js',
+    '?? new-file.js',
+    'D  gone.js',
+    'R  new.js\0old.js',
+  ].join('\0')
+  const { changes, note } = await collectGitChanges({
+    runner: async () => ({ code: 0, stdout: statusZ, stderr: '' }),
+  })
+  assert.equal(note, null)
+  assert.deepEqual(changes, [
+    { path: 'src/commands.js', changeType: 'modified' },
+    { path: 'new-file.js', changeType: 'added' },
+    { path: 'gone.js', changeType: 'deleted' },
+    { path: 'new.js', oldPath: 'old.js', changeType: 'renamed' },
+  ])
+})
+
+test('collectGitChanges 在 git 失败时返回可读说明', async () => {
+  const { changes, note } = await collectGitChanges({
+    runner: async () => ({ code: 128, stdout: '', stderr: 'fatal: not a git repository' }),
+  })
+  assert.equal(changes, null)
+  assert.match(note, /fatal: not a git repository/)
 })
 
 test('review handler 注入 impact_analyze 提示', async () => {

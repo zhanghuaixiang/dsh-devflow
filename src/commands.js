@@ -1,5 +1,7 @@
 import { readFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
 import { COMMIT_ID_PATTERN, COMMIT_TYPE_ALIASES, normalizeCommitType } from './changes/commit.js'
+import { parseStatusZ } from './changes/git.js'
 
 const TYPE_LABELS = { feature: '需求开发', change: '需求修改', bugfix: '缺陷修复' }
 
@@ -11,18 +13,79 @@ const TYPE_PATTERN = Object.keys(COMMIT_TYPE_ALIASES)
   .join('|')
 const TYPE_RE = new RegExp(`^(${TYPE_PATTERN})\\s*[:：]?\\s*(.*)$`, 'i')
 
+/**
+ * Change-list status codes reported next to the ask-for-id hint.
+ * `git status --porcelain` codes folded into 新增/修改/删除 (+重命名 for R/C).
+ */
+const CHANGE_STATUS_LABELS = {
+  added: '新增',
+  modified: '修改',
+  deleted: '删除',
+  renamed: '重命名',
+}
+
+/** One-line `路径（状态）` entry; the path column of porcelain keeps spaces intact. */
+function formatChangeLine(file) {
+  const label = CHANGE_STATUS_LABELS[file.changeType] ?? file.changeType
+  return `- ${file.path}（${label}）`
+}
+
+/**
+ * List current Git changes (staged + unstaged + untracked) for the
+ * ask-for-id hint. Any failure (not a repo, git missing, timeout, sandbox)
+ * degrades to `{ changes: null, note }` — the hint must never block the
+ * command; it is only an aid for the user to pick the id.
+ */
+export async function collectGitChanges({ root = process.cwd(), runner, signal, timeoutMs = 5000 } = {}) {
+  const runGit = runner ?? ((args) => new Promise(resolvePromise => {
+    execFile('git', args, {
+      cwd: root,
+      signal,
+      timeout: timeoutMs,
+      maxBuffer: 20 * 1024 * 1024,
+      windowsHide: true,
+    }, (error, stdout, stderr) => {
+      resolvePromise({
+        code: error ? (typeof error.code === 'number' ? error.code : 1) : 0,
+        stdout: String(stdout ?? ''),
+        stderr: String(stderr ?? error?.message ?? ''),
+      })
+    })
+  }))
+  const status = await runGit(['-c', 'core.quotepath=false', 'status', '--porcelain', '-z'])
+  if (status.code !== 0) {
+    return { changes: null, note: `无法读取 Git 变更（${status.stderr.trim() || 'git status 失败'}）` }
+  }
+  const changes = parseStatusZ(status.stdout)
+  return { changes, note: null }
+}
+
+/**
+ * Human-readable change list for the ask-for-id reply: a capped list of
+ * `路径（新增/修改/删除）` lines, or 「无可提交变更」 when the worktree is clean.
+ * Returns null when Git could not be read (no repo, git missing, …) so the
+ * hint stays a pure aid and never invents a state it cannot see.
+ */
+export function formatChangeListHint({ changes, note, cap = 20 } = {}) {
+  if (!changes) return note ? `（变更清单：${note}）` : null
+  if (!changes.length) return '当前工作区无可提交变更。'
+  const lines = changes.slice(0, cap).map(formatChangeLine)
+  const more = changes.length > cap ? `（另 ${changes.length - cap} 个未列出）` : ''
+  return `当前 Git 变更（${changes.length} 个文件）：\n${lines.join('\n')}${more}`
+}
+
 /** Parse `/devflow-commit <type> <id> [summary hint]`. */
 export function parseCommitInvocation(raw) {
   let input = String(raw ?? '').trim()
   input = input.replace(/^\/?devflow[_-]commit\b/i, '').trim()
-  if (!input) return { error: USAGE }
+  if (!input) return { error: USAGE, missingId: true }
 
   const match = input.match(TYPE_RE)
   if (!match) return { error: `无法识别提交类型。${USAGE}` }
 
   const type = normalizeCommitType(match[1])
   const rest = String(match[2] ?? '').trim().replace(/^#+/, '')
-  if (!rest) return { error: `缺少需求编号。${USAGE}` }
+  if (!rest) return { error: `缺少需求编号。${USAGE}`, missingId: true }
 
   const [id, ...restTokens] = rest.split(/\s+/)
   if (!COMMIT_ID_PATTERN.test(id)) {
@@ -31,12 +94,21 @@ export function parseCommitInvocation(raw) {
   return { type, id, summaryHint: restTokens.join(' ').trim() }
 }
 
-export function createCommitCommandHandler(auth) {
+export function createCommitCommandHandler(auth, { collectChanges = collectGitChanges, formatChanges = formatChangeListHint } = {}) {
   return async function handler(invocation) {
     if (invocation.signal?.aborted) return { kind: 'error', text: 'DevFlow: 命令已取消' }
     if (auth && !invocation.commandId) return { kind: 'error', text: USAGE }
     const parsed = parseCommitInvocation(invocation.rawInput)
-    if (parsed.error) return { kind: 'error', text: parsed.error }
+    if (parsed.error) {
+      // 缺编号（或完全没给参数）时，在询问编号的回复里附上当前 Git 变更清单，
+      // 方便用户对照选编号；清单只是辅助，读取失败不阻断命令。
+      let text = parsed.error
+      if (parsed.missingId) {
+        const hint = formatChanges(await collectChanges({ root: invocation.root, signal: invocation.signal }))
+        if (hint) text = `${parsed.error}\n${hint}`
+      }
+      return { kind: 'error', text }
+    }
 
     const { type, id, summaryHint } = parsed
     const token = auth?.issue(invocation.agent, { type, id })
@@ -155,7 +227,7 @@ export function createReviewCommandHandler() {
 }
 
 /** Bundles `/devflow-init` ensures: the context dashboard and the task board. */
-const INIT_TARGETS = ['dsh-context', 'dsh-taskboard']
+const INIT_TARGETS = ['dsh-context', '@linxin666/dsh-client-ui-task-board']
 
 /**
  * Known-compatible fallback pins per init target, tried in order when a bare
@@ -163,11 +235,19 @@ const INIT_TARGETS = ['dsh-context', 'dsh-taskboard']
  * name to registry `latest` with no compatibility pre-filter (it downloads
  * first, then rejects), so a freshly published target that raised its
  * `engines.dsh` floor bricks `/devflow-init` on older runtimes. Each pin names
- * a version whose `engines.dsh` covers every DSH this plugin's users can
- * reasonably run (verified against the npm registry when the list was written):
+ * a version whose `engines.dsh` covers a DSH generation this plugin's users can
+ * reasonably run (verified against the npm registry when the list was written);
+ * the retry loop walks the pins top-down until one applies:
  * - dsh-context@0.90.1: `>=0.2.0-rc.2 || >=0.2.1-rc.2 || >=0.2.2-rc.1 || >=0.2.3-alpha.3`
  *   (latest 0.91.x additionally demands `>=0.2.3-alpha.4` on one branch)
- * - dsh-taskboard@0.10.0: no `engines.dsh` at all (the floor arrived in 0.10.1)
+ * - @linxin666/dsh-client-ui-task-board@0.4.20: `>=0.2.2-rc.3`
+ *   (latest 0.4.24 demands `>=0.2.3-alpha.4`)
+ * - @linxin666/dsh-client-ui-task-board@0.4.14: `>=0.2.1-rc.3`
+ *   (0.4.15+ demand `>=0.2.2-rc.1`; this is the floor for 0.2.1-rc.3 hosts)
+ *
+ * This board is the one that publishes the `taskBoard` cordis service with the
+ * `snapshot/apply/registerExtension` face `devflow_team` builds on; the npm
+ * `dsh-taskboard` package registers `taskboard_*` tools but never that service.
  *
  * `installBundle` accepts a full `name@version` spec (`parseInstallSpec`
  * yields `{ kind: 'registry', name, range }` and pnpm pins exactly that), so a
@@ -175,13 +255,13 @@ const INIT_TARGETS = ['dsh-context', 'dsh-taskboard']
  */
 const INIT_FALLBACK_PINS = {
   'dsh-context': ['0.90.1'],
-  'dsh-taskboard': ['0.10.0'],
+  '@linxin666/dsh-client-ui-task-board': ['0.4.20', '0.4.14'],
 }
 
 /** Human-readable role of each init target, used in confirm cards and results. */
 const INIT_TARGET_ROLES = {
   'dsh-context': '上下文仪表盘',
-  'dsh-taskboard': '任务看板',
+  '@linxin666/dsh-client-ui-task-board': '任务看板',
 }
 
 function initTargetLabel(target) {

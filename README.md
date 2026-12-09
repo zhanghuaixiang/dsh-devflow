@@ -26,7 +26,7 @@ DSH 插件：调用一次 `impact_analyze`，直接返回**改动影响范围 + 
 
 `/devflow-review` 让 Agent 分析当前 Git 变更的影响范围与测试点；`/devflow-team` 显式发起多 agent 协作（可带 P0–P4 档位，省略时 Agent 先判档），把「判档 → 调用 `devflow_team`」的提示注入当前会话；`/devflow-commit` 解析提交类型与需求编号，把“总结变更 → 调用 `devflow_commit`”的提示注入当前会话。Agent 先总结改动要点，再调用工具；**仍然会弹出【是】【否】确认**，选【是】才提交。
 
-`/devflow-init` 通过宿主 PluginManager 安装 DevFlow 配套插件：`dsh-context`（上下文仪表盘）与 `dsh-taskboard`（任务看板，`/devflow-team` 的看板记录依赖它）。命令处理器会先逐个预检查已装/已启用状态——已装且已启用的跳过（幂等，可重复执行）；由 DSH 内置目录（profile `pnpm-workspace.yaml` 固定目录，include 行）挂载的包也会跳过——它们随 DSH 版本走，registry latest 可能要求更高的 DSH 版本，装了只会以 `incompatible-version` 失败；只把真正缺的目标放进清单。再弹出【是】【否】确认卡——**选【是】才安装**，确认窗口不可用时视为拒绝，绝不静默安装。多个目标逐个安装、逐条汇报结果，一个失败不影响其余目标的报告。裸名安装被宿主以 `incompatible-version` 拒绝时（registry latest 无兼容性预过滤，先下载后校验），自动降级到内置的已知兼容版本重试一次（`dsh-context@0.90.1`、`dsh-taskboard@0.10.0`，写死在 `INIT_FALLBACK_PINS`，随各目标实际 registry 的 `engines.dsh` 变化维护），降级成功会在结果里注明；所有候选都不兼容才报失败。安装失败时按 `ManagementError.code` 与 `packageResult.kind` 给出中文说明（如 `pnpm-missing` → 未找到 pnpm、`incompatible-version` → 与当前 DSH 版本不兼容），失败或取消的安装会回退 profile 的 `package.json` 与 `pnpm-lock.yaml`。
+`/devflow-init` 通过宿主 PluginManager 安装 DevFlow 配套插件：`dsh-context`（上下文仪表盘）与 `@linxin666/dsh-client-ui-task-board`（任务看板，`/devflow-team` 的看板记录依赖它——它发布 `taskBoard` cordis 服务（`snapshot/apply/registerExtension`），`dsh-taskboard` 只注册 `taskboard_*` 工具、不提供该服务，不能替代）。命令处理器会先逐个预检查已装/已启用状态——已装且已启用的跳过（幂等，可重复执行）；由 DSH 内置目录（profile `pnpm-workspace.yaml` 固定目录，include 行）挂载的包也会跳过——它们随 DSH 版本走，registry latest 可能要求更高的 DSH 版本，装了只会以 `incompatible-version` 失败；只把真正缺的目标放进清单。再弹出【是】【否】确认卡——**选【是】才安装**，确认窗口不可用时视为拒绝，绝不静默安装。多个目标逐个安装、逐条汇报结果，一个失败不影响其余目标的报告。裸名安装被宿主以 `incompatible-version` 拒绝时（registry latest 无兼容性预过滤，先下载后校验），自动降级到内置的已知兼容版本重试（`dsh-context@0.90.1`、`@linxin666/dsh-client-ui-task-board@0.4.20`/`@0.4.14`，写死在 `INIT_FALLBACK_PINS`，随各目标实际 registry 的 `engines.dsh` 变化维护），降级成功会在结果里注明；所有候选都不兼容才报失败。安装失败时按 `ManagementError.code` 与 `packageResult.kind` 给出中文说明（如 `pnpm-missing` → 未找到 pnpm、`incompatible-version` → 与当前 DSH 版本不兼容），失败或取消的安装会回退 profile 的 `package.json` 与 `pnpm-lock.yaml`。
 
 不发送 `/devflow-team` 时，直接给需求 Agent 会在**本会话直接完成**，不会自动建卡——多 agent 协作每多一段就多一次冷启动会话，耗时与开销都会翻倍，所以只在显式要求时才走。
 
@@ -203,7 +203,7 @@ devflow_team({ commandToken, requirement: '<需求原文>', pipeline: 'P2', titl
 
 `start: false` 只建卡、不派发，方便你先改 prompt 再手动运行根卡。看板手动运行仍会启动独立的 `liangshen` 主控会话。新检查点任务先 snapshot，再用 `devflow_subagent` 记录原生派发状态；历史卡保留原来的 `subagent` 流程。
 
-`devflow_subagent` 复用宿主原生派发与子会话展示，仅对已授权接管的当前 Agent 或执行该根卡的看板主控开放，必须指定本档位的 `agent_preset`。它不覆盖标准预设的工具配置。不要用继承当前预设的普通 `subagent` 或 `subagent_fork` 代替检查点角色派发。
+`devflow_subagent` 是 DevFlow 自实现的派发工具（不依赖 `@deepseek-ai/dsh-tool-subagent` 包，只通过注入的 `subagents` 服务调用宿主 `startActivation`，与原生 `subagent` 工具同一运行时），仅对已授权接管的当前 Agent 或执行该根卡的看板主控开放，必须指定本档位的 `agent_preset`。它不覆盖标准预设的工具配置。不要用继承当前预设的普通 `subagent` 或 `subagent_fork` 代替检查点角色派发。
 
 ### 结构化交接与判定
 
