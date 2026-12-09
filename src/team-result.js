@@ -238,7 +238,7 @@ export function createTeamResultTool({ getBoard, getRoot, getVersion = workspace
     },
     async execute(args, exec) {
       try {
-        const board = await getBoard()
+        const board = await getBoard(exec)
         assert(board, '任务看板不可用。')
         let context = coordinator(board, args.rootTaskId, exec)
         const needsVersion = args.action !== 'record' || args.result?.verdict === 'passed'
@@ -311,6 +311,9 @@ export function createTeamResultTool({ getBoard, getRoot, getVersion = workspace
         const current = saved.tasks?.find(item => item.id === task.id)
         const execution = current?.executions?.at(-1)
         assert(execution?.id && execution.endedAt !== undefined, '看板未确认阶段执行记录。')
+        // The real ledger replaces the integrations container wholesale, so the
+        // previous container is spread in explicitly; the local-file fallback
+        // applies the same patch merge.
         const snapshot = board.apply(randomUUID(), { kind: 'update', taskId: task.id, patch: { integrations: {
           ...current.integrations,
           [RESULT_INTEGRATION]: { schemaVersion: 1, runId: context.runId, executionId: execution.id, value },
@@ -330,7 +333,7 @@ export function createCheckpointDelegationGuard(getBoard) {
     if (!['subagent', 'subagent_fork', 'send_message'].includes(exec?.name)) return undefined
     const id = exec?.agent?.session?.id ?? exec?.agent?.session?.header?.id
     if (!id) return undefined
-    const board = await getBoard()
+    const board = await getBoard(exec)
     const root = board?.snapshot().tasks?.find(task => {
       return !task.parentId && Object.hasOwn(task.integrations ?? {}, 'devflow-checkpoint') && (
         (isSessionTeamActive(task) && task.integrations['devflow-session'].sessionId === id)
@@ -358,7 +361,7 @@ export function createStructuredOutcomeGuard({ getBoard, getRoot, getVersion = w
     if (exec?.name !== 'task_board_manage' || exec.arguments?.action !== 'record-external-outcome'
       || exec.arguments.result !== 'succeeded') return undefined
     try {
-      const board = await getBoard()
+      const board = await getBoard(exec)
       if (!board) return undefined
       const tasks = board.snapshot().tasks ?? []
       const task = tasks.find(item => item.id === exec.arguments.taskId)

@@ -486,8 +486,8 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
     async execute(args = {}, exec) {
       if (args.resume === true) {
         try {
-          const board = await resolveBoard(getBoard)
-          if (!board) throw new Error('任务看板不可用。')
+          const board = await resolveBoard(getBoard, exec)
+          if (!board) throw new Error('任务看板不可用，且无法使用工作区本地账本。')
           const root = board.snapshot().tasks?.find(task => task.id === args.rootTaskId)
           const pipeline = teamPipelineOf(root)
           const roles = rolesForPipeline(pipeline)
@@ -537,9 +537,16 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
       const roles = rolesForPipeline(pipeline)
       let notes = String(args.notes ?? '').trim()
 
-      const board = await resolveBoard(getBoard)
-      if (!board) {
-        return failed('board-unavailable', '任务看板未启用，无法建卡。请先在设置里打开任务看板。')
+      const board = await resolveBoard(getBoard, exec)
+      const degraded = board?.source === 'local-file'
+      const warnings = degraded
+        ? ['任务看板未启用：已降级为工作区本地账本（.devflow/team-board.json），协作照常进行，但没有看板界面；装上任务看板插件后恢复界面。']
+        : []
+      const effectiveBoard = board
+      if (!effectiveBoard) {
+        // The plugin-level resolver already tried the local ledger; reaching
+        // here means even the workspace root was unavailable.
+        return failed('board-unavailable', '任务看板未启用，且无法定位工作区来使用本地账本：无法建卡。请先在设置里打开任务看板。')
       }
 
       const presetFailure = teamPresetFailure(getPresets, roles, { requireOrchestrator: args.start === false })
@@ -558,12 +565,12 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
       }
       try {
         const active = currentSessionTeam(exec?.agent)
-          ?? findSessionTeam(board, initiator)
+          ?? findSessionTeam(effectiveBoard, initiator)
         if (active) return failed('session-busy', `当前会话正在执行根卡 ${active.rootTaskId ?? active.id}，请先回填并结束原协作。`)
       } catch (error) {
         return failed('board-refused', `无法核对当前协作：${error?.message ?? error}`)
       }
-      const apply = action => board.apply(randomUUID(), action, initiator)
+      const apply = action => effectiveBoard.apply(randomUUID(), action, initiator)
 
       let snapshot
       let rootTaskId
@@ -572,7 +579,7 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
       const tagList = [{ name: ROOT_TAG }, { name: pipeline }]
       if (targetId) {
         try {
-          snapshot = board.snapshot()
+          snapshot = effectiveBoard.snapshot()
         } catch (error) {
           return failed('board-refused', `无法读取原根卡：${error?.message ?? error}`)
         }
@@ -637,7 +644,7 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
               integrations: { ...originalRoot.integrations, [RESULT_INTEGRATION]: { schemaVersion: 1 } },
             },
           })
-          createTeamSubtasks(board, { rootId: rootTaskId, title, initiator, roles, notes, pipeline, tasks, existingTasks: existingChildren, refreshExisting: Boolean(targetId) })
+          createTeamSubtasks(effectiveBoard, { rootId: rootTaskId, title, initiator, roles, notes, pipeline, tasks, existingTasks: existingChildren, refreshExisting: Boolean(targetId) })
           snapshot = apply({
             kind: 'update',
             taskId: rootTaskId,
@@ -650,7 +657,7 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
             },
           })
         } catch (error) {
-          markRootFailed(board, rootTaskId, initiator)
+          markRootFailed(effectiveBoard, rootTaskId, initiator)
           return {
             ...failed('board-refused', `${error?.message ?? String(error)}。已建成的子卡保留在看板上；请发送 /devflow-team ${pipeline} --root ${rootTaskId}（rootTaskId）续建。`),
             pipeline,
@@ -664,7 +671,7 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
       }
 
       if (roles.length && findTask(snapshot, rootTaskId)?.integrations?.[RESULT_INTEGRATION]?.schemaVersion !== 1) {
-        markRootFailed(board, rootTaskId, initiator)
+        markRootFailed(effectiveBoard, rootTaskId, initiator)
         return {
           ...failed('result-protocol-unavailable', '看板未保留结构化协议标记，不能派发；请检查看板兼容性。'),
           pipeline, rootTaskId, rootTitle: title, tasks,
@@ -680,7 +687,7 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
           }
         }
       } catch (error) {
-        markRootFailed(board, rootTaskId, initiator)
+        markRootFailed(effectiveBoard, rootTaskId, initiator)
         return { ...failed('checkpoint-unavailable', `无法保存检查点：${error?.message ?? error}`), pipeline, rootTaskId, rootTitle: title, tasks }
       }
 
@@ -696,7 +703,7 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
         executionMode: '',
         dispatchPrompt: '',
         tasks,
-        warnings: [],
+        warnings,
         sessionDefaultPermission: permissionOf(snapshot),
         maxSubtaskDepth: limitOf(snapshot, 'maxSubtaskDepth'),
       }
@@ -738,9 +745,9 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
         if (checkpointOf(findTask(snapshot, rootTaskId))?.ownerSessionId !== initiator) {
           throw new Error('看板未保留检查点主控归属')
         }
-        bindSessionTeam(exec.agent, board, rootTaskId, roles.map(role => role.preset))
+        bindSessionTeam(exec.agent, effectiveBoard, rootTaskId, roles.map(role => role.preset))
       } catch (error) {
-        markRootFailed(board, rootTaskId, initiator)
+        markRootFailed(effectiveBoard, rootTaskId, initiator)
         return {
           ...base,
           ok: false,
@@ -775,15 +782,17 @@ function findTask(snapshot, taskId) {
 /**
  * Resolve the board service, tolerating a resolver that throws.
  *
- * The board may mount later than DevFlow, so an absent or throwing resolver is
- * an ordinary "not available yet" answer for the caller to report in Chinese,
- * never a tool crash.
+ * The board may mount later than DevFlow; when the task-board plugin is absent
+ * the plugin-level resolver answers a local-file ledger (marked `source:
+ * 'local-file'`) instead of undefined, so coordination degrades instead of
+ * stopping. An absent or throwing resolver is still an ordinary "not
+ * available" answer for the caller to report in Chinese, never a tool crash.
  */
-async function resolveBoard(getBoard) {
+async function resolveBoard(getBoard, exec) {
   if (typeof getBoard !== 'function') return undefined
   let board
   try {
-    board = await getBoard()
+    board = await getBoard(exec)
   } catch {
     return undefined
   }

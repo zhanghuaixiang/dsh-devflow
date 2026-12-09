@@ -593,7 +593,9 @@ test('宿主命令授权只对同一 Agent 生效，消费后拒绝重放', asyn
   const commandToken = messages[0].content[0].text.match(/commandToken: '([^']+)'/)[1]
   await assert.rejects(team.execute({ commandToken }, { agent: {} }), /未授权/)
   const result = await team.execute({ commandToken, pipeline: 'P4' }, exec)
-  assert.equal(result.reason, 'board-unavailable')
+  // 看板缺失已降级为本地账本（boardReads 仍 > 0 证明解析器查过 taskBoard）；
+  // 该 exec 没有会话，建卡在会话检查处停下。
+  assert.equal(result.reason, 'session-unavailable')
   assert.ok(boardReads > 0)
   await assert.rejects(team.execute({ commandToken }, exec), /未授权/)
 })

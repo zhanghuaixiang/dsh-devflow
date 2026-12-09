@@ -5,6 +5,7 @@ import { resolveConfig } from './src/config.js'
 import { createSessionExecutionGuard, sessionOutcomeGuard } from './src/team-session.js'
 import { createCheckpointDelegationGuard, createStructuredOutcomeGuard, createTeamResultTool } from './src/team-result.js'
 import { createRootResolver, hideInRolePresets, presetOfAgent, ROLE_PRESETS } from './src/shared.js'
+import { createLocalBoardLedger } from './src/local-board.js'
 import { PRESET_DEFINITIONS } from './src/presets.js'
 import { apply as applyDelegation, inject as delegationInject } from './src/team-delegation.js'
 import { withLosslessResult } from './src/lossless.js'
@@ -435,8 +436,12 @@ export function apply(ctx, config = {}) {
 
   const getRoot = createRootResolver(ctx)
   const getBoard = boardResolver(ctx)
-  ctx.on?.('tools/pre-execute', asPreExecuteGuard(createStructuredOutcomeGuard({ getBoard, getRoot })))
-  ctx.on?.('tools/pre-execute', asPreExecuteGuard(createCheckpointDelegationGuard(getBoard)))
+  // Board absence is a degraded mode, not a stop: coordination falls back to a
+  // workspace-local ledger behind the same snapshot/apply face, so the entry
+  // tool, the result tool and the pre-execute guards all see a service.
+  const getBoardWithFallback = async exec => (await getBoard()) ?? createLocalBoardLedger(getRoot(exec))
+  ctx.on?.('tools/pre-execute', asPreExecuteGuard(createStructuredOutcomeGuard({ getBoard: getBoardWithFallback, getRoot })))
+  ctx.on?.('tools/pre-execute', asPreExecuteGuard(createCheckpointDelegationGuard(getBoardWithFallback)))
   const teamAuth = createCommandAuth('/devflow-team', (args, parsed) => ({
     ...args,
     requirement: parsed.requirement,
@@ -449,9 +454,9 @@ export function apply(ctx, config = {}) {
   // `return` inside the factories: the Host snapshots the value the instant
   // `execute()` settles (before any post-execute seam), so this pre-register
   // wrapper is the only single point that covers every return path.
-  ctx.tools.register(withLosslessResult(createTeamResultTool({ getBoard, getRoot })), { when: hideInRolePresets(ctx) })
+  ctx.tools.register(withLosslessResult(createTeamResultTool({ getBoard: getBoardWithFallback, getRoot })), { when: hideInRolePresets(ctx) })
   ctx.tools.register(withLosslessResult(teamAuth.protect(createTeamEntryTool({
-    getBoard,
+    getBoard: getBoardWithFallback,
     getRoot,
     getActivity: sessionId => {
       const sessions = ctx.get?.('sessions')

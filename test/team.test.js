@@ -1,6 +1,9 @@
 import { test, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createLocalBoardLedger } from '../src/local-board.js'
 import {
   createTeamEntryTool,
   createTeamSubtasks,
@@ -64,6 +67,7 @@ function missingRegistry() {
 }
 
 let exec
+const tmpRoot = mkdtempSync(join(tmpdir(), 'devflow-team-degraded-'))
 beforeEach(() => {
   exec = { agent: { session: { id: 'session-1' } } }
 })
@@ -465,17 +469,36 @@ test('看板丢弃结构化协议标记时停止派发，不留下假协作', as
   assert.equal(board.calls.some(call => call.action.patch?.integrations?.['devflow-session']), false)
 })
 
-test('看板不存在时给中文提示而不是抛错', async () => {
+test('getBoard 完全不可用时报中文错误而不是抛错', async () => {
   const result = await toolFor(undefined).execute(args({ requirement: 'x' }), exec)
   assert.equal(result.ok, false)
   assert.equal(result.reason, 'board-unavailable')
   assert.match(result.message, /任务看板/)
 })
 
-test('getBoard 抛错也走同一分支', async () => {
-  const result = await toolFor(undefined).execute(args({ requirement: 'x' }), exec)
-  assert.equal(result.ok, false)
-  assert.equal(result.reason, 'board-unavailable')
+test('看板降级为本地账本时建卡成功并带提示', async () => {
+  // 插件层的 getBoardWithFallback 在真实看板缺失时注入 createLocalBoardLedger；
+  // 这里用它的输出模拟该注入，断言入口工具的降级路径端到端可用。
+  const ledger = createLocalBoardLedger(tmpRoot)
+  const result = await toolFor(ledger).execute(args({ requirement: '无看板协作' }), exec)
+  assert.equal(result.ok, true)
+  assert.equal(result.warnings.length, 1)
+  assert.match(result.warnings[0], /任务看板未启用/)
+  assert.match(result.warnings[0], /team-board\.json/)
+  assert.ok(result.rootTaskId, '根卡已建')
+  const snapshot = ledger.snapshot()
+  const root = snapshot.tasks.find(task => task.id === result.rootTaskId)
+  assert.equal(root.status, 'running', '当前会话接管成功')
+  assert.equal(root.integrations?.['devflow-results']?.schemaVersion, 1)
+  assert.ok(root.integrations?.['devflow-checkpoint'], '检查点已写入')
+  assert.equal(snapshot.tasks.filter(task => task.parentId === result.rootTaskId).length, 4, 'P4 四张子卡齐全')
+})
+
+test('真实看板存在时不降级、不提示', async () => {
+  const board = fakeBoard()
+  const result = await toolFor(board).execute(args({ requirement: '正常看板' }), exec)
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.warnings, [])
 })
 
 test('子卡建失败时如实报告已建到哪一步', async () => {
