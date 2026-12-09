@@ -133,6 +133,47 @@ test('自实现派发：缺 exec.agent 或未授权协作时如实报错', async
   await assert.rejects(definition.execute({}, {}), /calling agent|已授权的 DevFlow 协作/)
 })
 
+test('自实现派发：resolveMaxDepth 抛错时降级为省略 maxDepth，派发不中断（rc.3 崩溃回归）', async () => {
+  const { ctx, registered, logs } = fixture()
+  await applyDelegation(ctx)
+  const calls = []
+  ctx.subagents.startActivation = async spec => {
+    calls.push(spec)
+    return { name: 'df-rc3' }
+  }
+  // Host release whose resolveMaxDepth reads an uninitialized config service.
+  ctx.subagents.resolveMaxDepth = () => { throw new TypeError("Cannot read properties of undefined (reading 'maxDepth')") }
+  const { definition } = registered[0]
+  const agent = { session: { id: 'parent' } }
+  const board = { snapshot: () => ({ tasks: [{ id: 'root', integrations: sessionTeamIntegration('parent'), executions: [] }] }) }
+  bindSessionTeam(agent, board, 'root', ['devflow-developer'])
+  const value = await definition.execute(
+    { prompt: 'do it', description: '测试派发', agent_preset: 'devflow-developer' },
+    { agent, signal: { throwIfAborted() {} } })
+  assert.deepEqual(value, { kind: 'activation', name: 'df-rc3' })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].maxDepth, undefined, '深度上限降级为 provider-managed，请求里省略该字段')
+  assert.equal(calls[0].agentPreset, 'devflow-developer', '预设转发不受降级影响')
+  assert.ok(logs.some(([level, message]) => level === 'warn' && message.includes('resolveMaxDepth')), '降级原因有 warn 留痕')
+})
+
+test('自实现派发：resolveMaxDepth 缺失或返回非数值时同样省略 maxDepth', async () => {
+  const { ctx, registered } = fixture()
+  await applyDelegation(ctx)
+  const calls = []
+  ctx.subagents.startActivation = async spec => {
+    calls.push(spec)
+    return { name: 'df-x' }
+  }
+  delete ctx.subagents.resolveMaxDepth
+  const { definition } = registered[0]
+  const agent = { session: { id: 'parent' } }
+  const board = { snapshot: () => ({ tasks: [{ id: 'root', integrations: sessionTeamIntegration('parent'), executions: [] }] }) }
+  bindSessionTeam(agent, board, 'root', ['devflow-developer'])
+  await definition.execute({ prompt: 'p', description: 'd', agent_preset: 'devflow-developer' }, { agent, signal: { throwIfAborted() {} } })
+  assert.equal(calls[0].maxDepth, undefined)
+})
+
 test('自实现派发：spawn 提供者缺席时延迟挂载并记录 warn，provider-added 到达后补挂', async () => {
   const { ctx, registered, logs } = fixture({ providers: [] })
   await applyDelegation(ctx)

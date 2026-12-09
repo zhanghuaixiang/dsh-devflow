@@ -190,7 +190,13 @@ function delegationDefinition(ctx, toolName, allowedPresets) {
       // when it comes back undefined (fresh-context providers then own depth
       // enforcement); a numeric cap is forwarded as-is. Mirroring that shape
       // matters because request.maxDepth presence switches host-side branches.
-      const resolvedDepth = ctx.subagents.resolveMaxDepth?.(1)
+      //
+      // resolveMaxDepth is host-internal surface: some releases read their own
+      // config service unguarded and throw (rc.3 crashed every dispatch with
+      // "Cannot read properties of undefined (reading 'maxDepth')"). A throw
+      // must degrade to "provider owns depth enforcement" — the same shape the
+      // native tool produces for `provider-managed` — never break dispatch.
+      const resolvedDepth = safeResolveMaxDepth(ctx, exec)
       const request = {
         ...args.cwd === undefined ? {} : { cwd: args.cwd },
         prompt: [{ type: 'text', text: args.prompt }],
@@ -215,6 +221,25 @@ function delegationDefinition(ctx, toolName, allowedPresets) {
 
 const PROVIDER = 'spawn'
 const ALLOWED_PRESETS = ['devflow-analyst', 'devflow-developer', 'devflow-reviewer', 'devflow-tester']
+
+/**
+ * Resolve the delegation depth cap without letting host-internal drift break
+ * dispatch. The numeric contract is `1` (the spawn provider enforces depth),
+ * but `resolveMaxDepth` itself is a host service method: releases where its
+ * config dependency is not initialized throw on any call. Treat every failure
+ * shape — missing service, missing method, thrown error — as "provider-managed"
+ * and return undefined, which omits `maxDepth` from the activation request.
+ */
+function safeResolveMaxDepth(ctx, exec) {
+  try {
+    const resolved = ctx.subagents?.resolveMaxDepth?.(1)
+    return Number.isFinite(resolved) ? resolved : undefined
+  } catch (error) {
+    exec?.log?.warn?.(`resolveMaxDepth 不可用（${error?.message ?? error}），本次派发由宿主自行管理委派深度。`)
+    ctx.logger?.warn?.(`devflow-delegation: resolveMaxDepth failed (${error?.message ?? error}); dispatching without maxDepth`)
+    return undefined
+  }
+}
 
 /**
  * Mount the self-implemented delegation tool. Mirrors the native package's
