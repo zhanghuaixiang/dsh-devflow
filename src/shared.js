@@ -67,7 +67,7 @@ export function hideInRolePresets(ctx) {
 export function createRootResolver(ctx) {
   return exec => {
     const session = exec?.agent?.session
-    const workingDirectory = ctx.get('workingDirectory')
+    const workingDirectory = safeWorkingDirectory(ctx)
     if (session && workingDirectory?.get) {
       try {
         const effective = workingDirectory.get(session)
@@ -82,5 +82,26 @@ export function createRootResolver(ctx) {
       console.error(`[DevFlow] getRoot resolved: ${fallback} (session=${session?.id}, cwd=${session?.header?.cwd})`)
     }
     return fallback
+  }
+}
+
+/**
+ * The web panel has no session: it resolves the board for the whole plugin
+ * workspace. A minimal context (tests, tool-only compositions) may not expose
+ * `get`, so this collapses to `process.cwd()` instead of throwing.
+ */
+export function defaultWorkspaceRoot(ctx) {
+  try {
+    return ctx.get('workingDirectory')?.defaultDirectory ?? process.cwd()
+  } catch {
+    return process.cwd()
+  }
+}
+
+function safeWorkingDirectory(ctx) {
+  try {
+    return ctx.get('workingDirectory')
+  } catch {
+    return undefined
   }
 }

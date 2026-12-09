@@ -484,7 +484,7 @@ test('看板降级为本地账本时建卡成功并带提示', async () => {
   assert.equal(result.ok, true)
   assert.equal(result.warnings.length, 1)
   assert.match(result.warnings[0], /任务看板未启用/)
-  assert.match(result.warnings[0], /team-board\.json/)
+  assert.match(result.warnings[0], /team-boards/)
   assert.ok(result.rootTaskId, '根卡已建')
   const snapshot = ledger.snapshot()
   const root = snapshot.tasks.find(task => task.id === result.rootTaskId)

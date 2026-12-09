@@ -1,10 +1,11 @@
 {
   "name": "dsh-ics-devflow",
-  "version": "0.10.12",
+  "version": "0.10.19",
   "type": "module",
   "description": "DevFlow: analyze Git changes, generate test points, commit with conventional messages, run an agent team on the task board, and install the dsh-context bundle. Usage: /devflow-review; /devflow-commit feature|change|bugfix <id> [summary]; /devflow-team [P0-P4] <requirement>; /devflow-init.",
   "exports": {
     ".": "./index.js",
+    "./client": "./lib/client.js",
     "./tool": "./src/tool.js",
     "./locale/*.json": "./locale/*.json",
     "./commit": "./commit-plugin.js",
@@ -17,6 +18,7 @@
     "index.js",
     "commit-plugin.js",
     "team-plugin.js",
+    "lib/client.js",
     "src",
     "cordis.patch.yml",
     "locale/*.json",
@@ -25,12 +27,25 @@
     "docs"
   ],
   "scripts": {
-    "test": "node --test test/analyze.test.js test/vue2.test.js test/git.test.js test/report.test.js test/commit.test.js test/commit-tool.test.js test/commit-command.test.js test/init-command.test.js test/presets.test.js test/team.test.js test/board-entry.test.js test/team-session.test.js test/team-delegation.test.js test/team-result.test.js test/team-resume.test.js test/unknown-tool-guard.test.js test/team-plugin-guards.test.js test/lossless.test.js",
+    "test": "node --test test/analyze.test.js test/vue2.test.js test/git.test.js test/report.test.js test/commit.test.js test/commit-tool.test.js test/commit-command.test.js test/init-command.test.js test/presets.test.js test/team.test.js test/board-entry.test.js test/team-session.test.js test/team-delegation.test.js test/team-result.test.js test/team-resume.test.js test/unknown-tool-guard.test.js test/team-plugin-guards.test.js test/lossless.test.js test/state-polling.test.js",
+    "build:client": "tsdown",
     "cli": "node src/cli.js"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ],
+      "platform": "web"
     }
+  },
+  "devDependencies": {
+    "react": "^18.2.0",
+    "tsdown": "^0.22.2"
   }
 }

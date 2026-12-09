@@ -78,6 +78,75 @@ function defaultRunGit(args, { root, signal, timeoutMs }) {
 }
 
 /**
+ * Collect committed changes inside a commit range `from..to` via
+ * `git diff --name-status`. Unlike the working-tree mode there is no
+ * untracked/status fallback: the range is explicit user input, so a bad
+ * revision must fail loudly instead of silently degrading.
+ * Returns `{ kind: 'not-git' }` outside a repository; `runGit` is injectable for tests.
+ */
+export async function collectRangeChanges({
+  root,
+  range,
+  signal,
+  timeoutMs = 15000,
+  runGit = defaultRunGit,
+}) {
+  const { from, to } = range ?? {}
+  if (!from || !to) throw new Error('DevFlow: 区间解析失败：--range 需要 A..B 两个端点')
+  const opts = { root, signal, timeoutMs }
+  let inside
+  try {
+    inside = String(await runGit(['rev-parse', '--is-inside-work-tree'], opts)).trim()
+  } catch (error) {
+    // Sandbox or permission errors should not be treated as "not a git repo".
+    if (/sandbox|access denied|eperm|permission/i.test(String(error?.message ?? error))) {
+      throw new Error(`DevFlow: Git 命令被沙箱或权限拦截（${error.message}）。请在完全权限下运行，或手动传 paths。`)
+    }
+    return { kind: 'not-git' }
+  }
+  if (inside !== 'true') return { kind: 'not-git' }
+
+  let repoRoot = root
+  try {
+    const top = String(await runGit(['rev-parse', '--show-toplevel'], opts)).trim()
+    if (top && isAbsolute(top)) repoRoot = top
+  } catch (error) {
+    if (/sandbox|access denied|eperm|permission/i.test(String(error?.message ?? error))) {
+      throw new Error(`DevFlow: Git 命令被沙箱或权限拦截（${error.message}）。请在完全权限下运行，或手动传 paths。`)
+    }
+    // keep the session directory as the repository root
+  }
+  const repoOpts = { root: repoRoot, signal, timeoutMs }
+
+  let rawFiles
+  try {
+    const out = await runGit(['-c', 'core.quotepath=false', 'diff', '--name-status', '-M', '--no-ext-diff', '-z', from, to], repoOpts)
+    rawFiles = parseNameStatusZ(out)
+  } catch (error) {
+    if (/sandbox|access denied|eperm|permission/i.test(String(error?.message ?? error))) {
+      throw new Error(`DevFlow: Git diff 被沙箱或权限拦截（${error.message}）。请在完全权限下运行，或手动传 paths。`)
+    }
+    // No status fallback here: a bad revision/unborn branch in an explicit
+    // range is user input error and must be reported, not papered over.
+    throw new Error(`DevFlow: 区间解析失败：${error.message}`)
+  }
+
+  const skippedOutside = []
+  const files = []
+  for (const file of rawFiles) {
+    const path = toWorkspacePath(root, repoRoot, file.path)
+    if (!path) {
+      skippedOutside.push(file.path)
+      continue
+    }
+    const oldPath = file.oldPath ? toWorkspacePath(root, repoRoot, file.oldPath) : undefined
+    files.push({ ...file, path, ...(oldPath ? { oldPath } : {}) })
+  }
+
+  return { kind: 'git-range', range: { from, to }, base: from, repoRoot, files, skippedOutside, sessionRoot: root }
+}
+
+/**
  * Collect working-tree changes relative to `base`.
  * Returns `{ kind: 'not-git' }` outside a repository; `runGit` is injectable for tests.
  */

@@ -4,8 +4,9 @@ import { createCommandAuth } from './src/command-auth.js'
 import { resolveConfig } from './src/config.js'
 import { createSessionExecutionGuard, sessionOutcomeGuard } from './src/team-session.js'
 import { createCheckpointDelegationGuard, createStructuredOutcomeGuard, createTeamResultTool } from './src/team-result.js'
-import { createRootResolver, hideInRolePresets, presetOfAgent, ROLE_PRESETS } from './src/shared.js'
+import { createRootResolver, defaultWorkspaceRoot, hideInRolePresets, presetOfAgent, ROLE_PRESETS } from './src/shared.js'
 import { createLocalBoardLedger } from './src/local-board.js'
+import { installDevflowWebPanel } from './src/web-panel.js'
 import { PRESET_DEFINITIONS } from './src/presets.js'
 import { apply as applyDelegation, inject as delegationInject } from './src/team-delegation.js'
 import { withLosslessResult } from './src/lossless.js'
@@ -440,6 +441,14 @@ export function apply(ctx, config = {}) {
   // workspace-local ledger behind the same snapshot/apply face, so the entry
   // tool, the result tool and the pre-execute guards all see a service.
   const getBoardWithFallback = async exec => (await getBoard()) ?? createLocalBoardLedger(getRoot(exec))
+  // Read-only web panel route (Part 1). The panel shares the exact board
+  // resolver above — real board or local ledger — and never applies anything.
+  // It binds lazily: webless profiles never mount a web server, so this stays
+  // absent there instead of pending the plugin on a service it will not get.
+  // A real task board is process-global; the local-ledger fallback is per
+  // workspace root, so the panel asks per workspace path to union them all.
+  installDevflowWebPanel(ctx, async workspacePath =>
+    (await getBoard()) ?? createLocalBoardLedger(workspacePath ?? defaultWorkspaceRoot(ctx)))
   ctx.on?.('tools/pre-execute', asPreExecuteGuard(createStructuredOutcomeGuard({ getBoard: getBoardWithFallback, getRoot })))
   ctx.on?.('tools/pre-execute', asPreExecuteGuard(createCheckpointDelegationGuard(getBoardWithFallback)))
   const teamAuth = createCommandAuth('/devflow-team', (args, parsed) => ({

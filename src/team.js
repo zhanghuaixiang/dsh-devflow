@@ -540,7 +540,7 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
       const board = await resolveBoard(getBoard, exec)
       const degraded = board?.source === 'local-file'
       const warnings = degraded
-        ? ['任务看板未启用：已降级为工作区本地账本（.devflow/team-board.json），协作照常进行，但没有看板界面；装上任务看板插件后恢复界面。']
+        ? ['任务看板未启用：已降级为本地账本（~/.dsh/devflow/team-boards/，不在项目目录内），协作照常进行，但没有看板界面；装上任务看板插件后恢复界面。']
         : []
       const effectiveBoard = board
       if (!effectiveBoard) {
