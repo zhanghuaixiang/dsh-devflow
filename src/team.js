@@ -34,14 +34,16 @@ export const TEAM_ROLES = [
   {
     preset: 'devflow-analyst',
     label: '需求分析',
-    mission: '把需求拆成可验收的条目，并找出真正要改的地方。',
+    mission: '把需求拆成可验收的条目，按六层列全落地范围（含全局配置这类易漏的周边层），并给出可直接照做的实现方案。',
     // Measured: this role spent 34 steps / 1.27M cache-read on a small
     // requirement. The budget caps exploration that buys no extra conclusion,
     // and anchoring on impact_analyze (when candidate files are already known)
     // replaces 3-5 grep rounds with one engine call.
-    budget: '工具调用预算 12 步以内：需求或 notes 已给出候选文件时，先 impact_analyze({ targets: [...] }) 一次拿反向依赖与测试召回，再抽读 2-3 个 inferred 边核实；引擎不可用或结果为空时回退 grep/glob 定位 3-5 个关键符号。读到能下结论就停，不要通读整个文件树。',
-    // 产出（四段 + ≤800 字交接块，第 4 段为「测试要点」并引用引擎 testPoints）与
-    // 只读边界住在 devflow-analyst persona —— 这里不再复制一份。
+    budget: '工具调用预算 12 步以内，按四段分配并随时可停：①范围勘察 ≤4 步——按「落地范围全景」的六层逐层找回相关位置，这阶段宁宽勿窄，漏掉一层比多读三个文件贵得多；②符号召回 ≤3 步——候选文件已知时用 impact_analyze({ targets: [...] }) 一次拿反向依赖与测试召回，抽读 2-3 个 inferred 边核实，引擎不可用或结果为空时回退 grep/glob；③方案核实 ≤2 步——只读「实现方案要点」要引用的那几处签名/调用顺序，不要为了写方案去通读实现；④收尾 ≤1 步。读到能对每一层下结论就停（不是读到对需求本身下结论就停），不要通读整个文件树。',
+    // 产出（六段 + ≤800 字交接块，第 4 段「落地范围全景」、第 5 段「实现方案要点」、
+    // 第 6 段「测试要点」并引用引擎 testPoints）与只读边界住在 devflow-analyst persona
+    // —— 这里不再复制一份。角色总数仍是四个：「方案设计」不单设角色，由 analyst 的
+    // 第 4/5 段承担（范围全景回答"一共要动几处"，方案要点回答"怎么动"）。
   },
   {
     preset: 'devflow-developer',
@@ -53,13 +55,13 @@ export const TEAM_ROLES = [
     preset: 'devflow-reviewer',
     label: '代码审核',
     mission: '审这次改动是否符合需求、是否引入风险。',
-    budget: '工具调用预算 12 步以内：只读本次改动的文件与直接调用方，不要扩散到无关模块。',
+    budget: '工具调用预算 12 步以内，按检查目标分两种读法：①范围完整性核对（优先，≤5 步）——按上游「落地范围全景」里标 [本次必做] 的层逐层确认开发是否真的改了，允许跳出本次改动去读那几层的落点（配置表、注册表、i18n 词条等），但只读该层与本次需求相关的部分，不要整文件通读；②常规审核（≤7 步）——只读本次改动的文件与直接调用方，不要扩散到无关模块。没有落地范围全景时全部按 ② 用。',
   },
   {
     preset: 'devflow-tester',
     label: '代码测试',
     mission: '真实执行测试，报告实际发生的通过/失败，而不是"应该没问题"。',
-    budget: '工具调用预算 15 步以内：先 impact_analyze 读 Git 工作区变更，拿 impact.mustRun 与 testPoints 作为选测试与设计用例的候选（引擎是静态召回，断言是否真能失败以你实际执行为准）；只跑与该改动直接相关的测试，不要跑整个仓库。',
+    budget: '工具调用预算 15 步以内：先 impact_analyze 读 Git 工作区变更，拿 impact.mustRun 与 testPoints 作为选测试与设计用例的候选（引擎是静态召回，断言是否真能失败以你实际执行为准）；只跑与该改动直接相关的测试，不要跑整个仓库。若上游给了「落地范围全景」，允许为验证「标 [本次必做] 的层是否真的改了」额外读那几层的落点或补 1-2 条针对性用例，这部分不超过 4 步。若子卡另带一段独立的审核说明，那段预算按该说明单独计算，不要从这 15 步里重复扣。',
     // P2/P3 没有独立审核角色，测试角色顺带做轻量 diff 审核（批次 4 降级：≤3 步、
     // 读 diff 与选测试并行一次两用）。P4 有独立 reviewer，这段不进子卡——两份
     // 会话读同一个 diff 只会花两份钱。是否拼接由 subtaskPrompt 按档位决定。
@@ -116,12 +118,13 @@ export const TEAM_PIPELINES = {
   P0: { label: '直做', stages: [], when: '单文件小修、明确的 bug 修复、目标文件已确定' },
   // Analysis only. Used when the requirement asks for a conclusion, not a change.
   P1: { label: '只分析', stages: ['devflow-analyst'], when: '只要求结论/影响面/评估，不要求改代码' },
-  // The cheap end-to-end loop: implement, then verify in one pass. This is the
-  // default: the analyst stage mostly repeats the orchestrator's own
-  // pre-dispatch exploration, so ordinary work starts here and upgrades only
-  // when the requirement turns out to need a dedicated analysis stage.
+  // The cheap end-to-end loop: implement, then verify in one pass.
+  // NOT a default: the orchestrator must pick a tier and pass it explicitly.
+  // The analyst stage mostly repeats the orchestrator's own pre-dispatch
+  // exploration, so plain edits to known files fit here; anything that adds a
+  // feature should go to P3 so the landing-scope sweep actually happens.
   P2: { label: '改+验', stages: ['devflow-developer', 'devflow-tester'], when: '≤3 个文件、改动明确、有可跑的测试' },
-  // The default for ordinary multi-file work.
+  // For ordinary multi-file work that needs a dedicated analysis stage.
   P3: { label: '标准', stages: ['devflow-analyst', 'devflow-developer', 'devflow-tester'], when: '多文件、需要专门的分析阶段、不动架构与契约' },
   // Everything, for work that can break other people's code. This is the only
   // pipeline with a dedicated reviewer: the tester's merged light review covers

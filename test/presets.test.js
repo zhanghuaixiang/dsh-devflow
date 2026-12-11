@@ -285,6 +285,94 @@ test('persona 与 TEAM_ROLES 契约一致：产出清单与引擎接线两边都
   assert.match(developer, /完整测试套件由测试角色跑/)
 })
 
+test('analyst 承担方案设计：落地范围全景 + 实现方案要点', () => {
+  const analyst = pluginNamed('devflow-analyst', '@deepseek-ai/dsh-persona').config.prefix
+  // 六段产出，第四段范围全景、第五段方案要点
+  assert.match(analyst, /输出固定包含六段/, 'analyst 应为六段产出')
+  assert.match(analyst, /落地范围全景/, '第四段：落地范围全景')
+  assert.match(analyst, /实现方案要点/, '第五段：实现方案要点（方案设计由 analyst 承担）')
+
+  // 六层必须齐全——漏掉「全局配置」正是范围片面的主因
+  for (const layer of ['数据/存储', '接口/契约', '全局配置', '初始化/装配', '界面/交互', '周边']) {
+    assert.match(analyst, new RegExp(layer.replace('/', '\\/')), `范围全景缺层：${layer}`)
+  }
+  // 三层标注与「不许整层跳过」
+  assert.match(analyst, /\[本次必做\]/)
+  assert.match(analyst, /\[本次不做\+原因\]/)
+  assert.match(analyst, /\[不涉及\+依据\]/)
+  assert.match(analyst, /不能因为需求原文没提到就排除/, '必须写明：需求没提不代表不需要')
+  assert.match(analyst, /逐层/, '必须要求逐层过一遍')
+
+  // 方案要点要落到开发不必再决策
+  assert.match(analyst, /接口签名|数据结构/, '方案要点应含数据结构/接口签名')
+  assert.match(analyst, /留待开发决定/, '无法确定的部分要显式标注')
+
+  // 交接块要带上必做项，否则下游拿不到范围基准
+  assert.match(analyst, /本次必做的层清单/, '交接块应含本次必做的层清单')
+})
+
+test('范围完整性闭环：reviewer 对照核对、tester 验收缺位层', () => {
+  const reviewer = pluginNamed('devflow-reviewer', '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(reviewer, /范围完整性/, 'reviewer 先做范围完整性核对')
+  assert.match(reviewer, /落地范围全景/, 'reviewer 对照上游范围全景')
+  assert.match(reviewer, /\[本次必做\]/, 'reviewer 只核对必做层')
+  assert.match(reviewer, /阻断/, '漏改应为阻断项')
+
+  const tester = pluginNamed('devflow-tester', '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(tester, /落地范围全景/, 'tester 对照范围全景')
+  assert.match(tester, /配置项缺失或取默认值/, 'tester 须测全局配置缺失场景')
+  assert.match(tester, /向后兼容/, '契约变更须测兼容')
+
+  const developer = pluginNamed('devflow-developer', '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(developer, /不要沉默跳过/, 'developer 发现范围遗漏不得沉默跳过')
+  assert.match(developer, /未做的部分及原因/, '遗漏要写进未做部分')
+})
+
+test('判档交主控：新增功能慎用 P2，不硬禁', () => {
+  const orchestrator = pluginNamed(ORCHESTRATOR, '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(orchestrator, /新增功能类需求慎用 P2/, 'liangshen 应写明新增功能慎用 P2')
+  assert.match(orchestrator, /全局配置/, '判据要提到全局配置这类周边层')
+  assert.match(orchestrator, /问用户/, '拿不准时应问用户而非硬禁')
+  // 没有硬禁：仍允许主控在小改动上选 P2
+  assert.ok(!/禁止.*P2/.test(orchestrator), '不应硬禁 P2')
+})
+
+test('跨段落一致性：预算分段、P1 无下游、P0/P2 边界', async () => {
+  // reviewer 的范围核对需要跳出本次改动读「必做层」，不能与「只读本次改动的文件」并存。
+  // 预算文案住在 team.js 的 TEAM_ROLES，不在 persona 里——两边都要查。
+  const { TEAM_ROLES } = await import('../src/team.js')
+  const budgetOf = preset => TEAM_ROLES.find(role => role.preset === preset).budget
+  assert.match(budgetOf('devflow-reviewer'), /允许跳出本次改动/, 'reviewer 预算须授权读必做层的落点，否则与范围核对冲突')
+  assert.match(budgetOf('devflow-reviewer'), /范围完整性核对/, 'reviewer 预算应含范围核对阶段')
+  // tester 的完整性验证也要有预算出口，且不得因出现审核字样而污染 P4 契约
+  assert.match(budgetOf('devflow-tester'), /落地范围全景/, 'tester 预算须给完整性验证留出口')
+  assert.ok(!/轻量审核/.test(budgetOf('devflow-tester')), 'tester 通用预算不得含「轻量审核」，否则 P4 也会带上')
+
+  const reviewer = pluginNamed('devflow-reviewer', '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(reviewer, /范围完整性/, 'reviewer persona 应有范围核对')
+
+  // analyst 在 P1（无开发）下仍要产方案，需显式说明不矛盾
+  const analyst = pluginNamed('devflow-analyst', '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(analyst, /P1/, 'analyst 应说明 P1 无下游时方案要点照写')
+  assert.match(analyst, /交接块是唯一会被原样转发/, '必须点明只有交接块会转发，六段正文不会')
+  // decision=no_changes 时仍要给六层依据，避免「不改就跳过全景」
+  assert.match(analyst, /no_changes/, '应说明 no_changes 与范围全景的关系')
+
+  // 编排器不能把「单文件小修直接做」写成另一套与 P0 冲突的说法
+  const orchestrator = pluginNamed(ORCHESTRATOR, '@deepseek-ai/dsh-persona').config.prefix
+  assert.match(orchestrator, /P0 直做/, '小修路径应映射到 P0 而不是另立规则')
+  assert.match(orchestrator, /分好段/, '编排器须提示保留分好段的预算')
+})
+
+test('没有任何档位被写成默认档（源码注释与文案一致）', async () => {
+  const { readFileSync } = await import('node:fs')
+  const teamSrc = readFileSync(new URL('../src/team.js', import.meta.url), 'utf8')
+  const pipelines = teamSrc.split('export const TEAM_PIPELINES')[1]?.split('export const')[0] ?? ''
+  assert.ok(!/This is the\s*\n?\s*\/\/ default/.test(pipelines), 'P2 注释不应自称 default')
+  assert.ok(!/The default for ordinary/.test(pipelines), 'P3 注释不应自称 default')
+  assert.match(pipelines, /NOT a default/, 'P2 注释应显式声明不是默认档')
+})
+
 test('批次 3 persona 契约：交接块 / 不提问 / 审核档位 / 返工四段模板', () => {
   // B5：analyst 第四段从「验收标准」换成「测试要点」，并带 ≤800 字交接块
   const analyst = pluginNamed('devflow-analyst', '@deepseek-ai/dsh-persona').config.prefix

@@ -294,9 +294,20 @@ test('analyst 与 tester 卡 prompt 接线 impact_analyze 引擎', async () => {
   const tester = byPreset('devflow-tester')
   assert.ok(analyst, 'P4 应建 analyst 卡')
   assert.ok(tester, 'P4 应建 tester 卡')
-  // analyst：targets 前瞻 + 引擎不可用时的回退路径
+  // analyst：先逐层勘察再收敛，targets 前瞻 + 引擎不可用时的回退路径
   assert.match(analyst, /impact_analyze\(\{ targets/ )
   assert.match(analyst, /引擎不可用或结果为空时回退/)
+  // 预算分阶段，且「下结论」的对象是每一层而不是需求本身
+  assert.match(analyst, /范围勘察/, 'analyst 预算应含范围勘察阶段')
+  assert.match(analyst, /符号召回/, 'analyst 预算应含符号召回阶段')
+  assert.match(analyst, /方案核实/, 'analyst 预算应含写出实现方案所需的核实阶段')
+  assert.match(analyst, /能对每一层下结论就停/, '收工条件应是每层都有结论，不是需求有结论')
+  assert.match(analyst, /宁宽勿窄/, '勘察阶段应明确允许放宽')
+  // 分阶段预算之和不得超过总预算，否则文案自相矛盾
+  const caps = [...analyst.matchAll(/≤(\d+) 步/g)].map(m => Number(m[1]))
+  const total = Number(analyst.match(/预算 (\d+) 步以内/)?.[1])
+  assert.ok(caps.length >= 4, '分阶段预算应有具体上限')
+  assert.ok(caps.reduce((a, b) => a + b, 0) <= total, `分阶段上限之和 ${caps.reduce((a, b) => a + b, 0)} 不应超过总预算 ${total}`)
   // tester：读工作区变更拿 mustRun/testPoints，并保留「静态召回以实际执行为准」的兜底
   assert.match(tester, /impact\.mustRun/)
   assert.match(tester, /静态召回/)
