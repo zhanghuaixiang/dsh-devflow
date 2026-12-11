@@ -311,13 +311,13 @@ test('批次 3 persona 契约：交接块 / 不提问 / 审核档位 / 返工四
   const orchestrator = pluginNamed(ORCHESTRATOR, '@deepseek-ai/dsh-persona').config.prefix
   assert.match(orchestrator, /send_message 续聊/, 'B1：返工应优先续聊原会话')
   assert.match(orchestrator, /需求原文/, 'B2：四段模板第 1 段')
-  assert.match(orchestrator, /首轮改动的文件清单与验证结果/, 'B2：四段模板第 2 段')
+  assert.match(orchestrator, /上一轮改动的文件清单与验证结果/, 'B2：四段模板第 2 段')
   assert.match(orchestrator, /退回问题清单原文/, 'B2：四段模板第 3 段')
   assert.match(orchestrator, /只改清单内文件/, 'B2：四段模板第 4 段')
   // B7：通用规则迁入 persona（根卡不再重复）
   assert.match(orchestrator, /record-external-outcome/, 'B7：回填动作在 persona')
   assert.match(orchestrator, /settle/, 'B7：settle 兜底在 persona')
-  assert.match(orchestrator, /最多返工 1 轮/, '返工上限在 persona')
+  assert.match(orchestrator, /最多返工 2 轮/, '返工上限在 persona')
 })
 
 test('角色 persona 写明不可提交与自身工具边界', () => {
@@ -341,6 +341,7 @@ test('批次 4 persona 契约：中断止损 / git 白名单 / 回填轮次与�
   const orchestrator = pluginNamed(ORCHESTRATOR, '@deepseek-ai/dsh-persona').config.prefix
   assert.match(orchestrator, /1\.5 倍/, 'liangshen persona 应写明超预算 1.5 倍才可 interrupt')
   assert.match(orchestrator, /轮次：/, 'liangshen persona 回填 summary 应固定带轮次字段')
+  assert.match(orchestrator, /markdown 分段/, '回填 summary 应要求 markdown 分段，避免一句逗到底')
   assert.match(orchestrator, /git status 核对/, 'liangshen persona 回填开发卡前应核对工作区变更')
 
   // developer：git 白名单——查改类放行，改历史与提交类全部禁止

@@ -9,9 +9,9 @@ import {
   createTeamSubtasks,
   TEAM_ROLES,
   TEAM_PIPELINES,
-  DEFAULT_PIPELINE,
   resolvePipeline,
   rolesForPipeline,
+  teamRootPrompt,
 } from '../src/team.js'
 
 /**
@@ -144,9 +144,9 @@ test('五档流水线各自的阶段数与顺序符合定义', () => {
   assert.ok(rolesForPipeline('P3').length < 4)
 })
 
-test('流水线名大小写与兜底解析', () => {
+test('流水线名大小写解析，空值/未知值都报错（没有默认档）', () => {
   assert.equal(resolvePipeline('p2').name, 'P2')
-  assert.equal(resolvePipeline(DEFAULT_PIPELINE).name, DEFAULT_PIPELINE)
+  assert.ok(resolvePipeline('').error, '空档位不再兜底成 P2')
   assert.ok(resolvePipeline('P9').error)
   assert.match(resolvePipeline('P9').error, /P0/)
   // 未知值不能悄悄降级成某一档，否则打错字就会付费
@@ -395,14 +395,48 @@ test('P2 根卡不出现并行派发指令（没有审核段）', async () => {
   assert.doesNotMatch(prompt, /同时派发/)
 })
 
-test('默认档是 P2：省略 pipeline 时不允许了', async () => {
-  // 缺省直接拒绝（missing-pipeline）是有意设计；这里验证的是显式空串等
-  // 边界值落到 P2，而不是 P3/P4。
-  assert.equal(DEFAULT_PIPELINE, 'P2')
-  assert.equal(resolvePipeline('p2').name, 'P2')
+test('没有默认档：P2 只在主控显式选中时才生效', async () => {
+  const board = fakeBoard()
+  // 空 pipeline 到工具这一层是被拦下的，由主控判档后必须显式传入
+  const missing = await toolFor(board).execute({ requirement: '加导出' }, exec)
+  assert.equal(missing.ok, false)
+  assert.equal(missing.reason, 'missing-pipeline')
+  assert.match(missing.message, /不再有默认档/)
+
+  const board2 = fakeBoard()
+  const chosen = await toolFor(board2).execute({ requirement: '加导出', pipeline: 'p2' }, exec)
+  assert.equal(chosen.ok, true)
+  assert.equal(chosen.pipeline, 'P2')
   assert.deepEqual(rolesForPipeline('P2').map(role => role.preset), [
     'devflow-developer', 'devflow-tester',
   ])
+})
+
+test('空/未知档位不会被渲染成「undefined 直做」的根卡 prompt', () => {
+  // 回归：移除默认档后 resolvePipeline('') 返回 {error}，旧代码取 chosen.name
+  // 得 undefined，再兜底成 P0 的 label，最终写出「流水线：undefined 直做」。
+  for (const bad of ['', 'P9', undefined, null]) {
+    assert.throws(() => teamRootPrompt('需求', '', { pipeline: bad }), /未知的流水线/, String(bad))
+  }
+  const ok = teamRootPrompt('需求', '', { pipeline: 'P2' })
+  assert.match(ok, /流水线：P2 改\+验/)
+  assert.ok(!ok.includes('undefined'))
+})
+
+test('原根卡档位不可识别时拒绝续建，而不是让 NaN 比较放行', async () => {
+  const board = fakeBoard()
+  // 只有 DevFlow 标签、没有 P0-P4 标签，也没有历史 prompt 里的档位
+  const root = { id: 'root-legacy', title: '旧卡', description: '需求', prompt: '需求',
+    tags: [{ name: 'DevFlow' }], status: 'todo', executions: [] }
+  board.tasks.push(root)
+
+  const renewed = await toolFor(board).execute({ rootTaskId: 'root-legacy', requirement: '再改一次', pipeline: 'P2' }, exec)
+  assert.equal(renewed.ok, false)
+  assert.equal(renewed.reason, 'unknown-root-pipeline')
+
+  const resumed = await toolFor(board).execute({ rootTaskId: 'root-legacy', resume: true, pipeline: 'P2' }, exec)
+  assert.equal(resumed.ok, false)
+  assert.equal(resumed.reason, 'unknown-root-pipeline')
 })
 
 test('P1 只分析的根卡只派分析阶段，动手前先问用户', async () => {

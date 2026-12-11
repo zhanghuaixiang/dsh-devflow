@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createBoardEntryExtension, BOARD_EXTENSION_ID } from '../src/board-entry.js'
-import { createTeamEntryTool, DEFAULT_PIPELINE, rolesForPipeline, teamRootTag } from '../src/team.js'
+import { createTeamEntryTool, rolesForPipeline, teamRootTag } from '../src/team.js'
 
 /**
  * A board double shaped like the real service: `apply` records actions and
@@ -41,14 +41,16 @@ function fakeBoard() {
   return board
 }
 
-/** A card as the board hands it to a launch handler. */
+/** A card as the board hands it to a launch handler. Board cards carry an
+ * explicit pipeline tag: there is no default scope, so an untagged DevFlow card
+ * is refused rather than expanded into P2. */
 function rootCard(overrides = {}) {
   return {
     id: 'root-1',
     title: '给设置页加导出按钮',
     description: '把当前配置导出为 JSON',
     prompt: '按需求实现',
-    tags: [{ name: teamRootTag }],
+    tags: [{ name: teamRootTag }, { name: 'P2' }],
     status: 'todo',
     executions: [],
     ...overrides,
@@ -102,6 +104,25 @@ test('普通卡（无 DevFlow 标签）完全不受影响', () => {
   assert.equal(handler(rootCard({ tags: undefined }), { trigger: 'manual' }), undefined)
 })
 
+test('DevFlow 卡没有档位标签时拒绝展开，不再默认 P2', async () => {
+  const board = fakeBoard()
+  const logs = []
+  const extension = createBoardEntryExtension({ getBoard: () => board, log: msg => logs.push(msg) })
+  let handler
+  extension.start({
+    launch: { intercept: fn => { handler = fn } },
+    integration: { read: () => undefined, write: () => {} },
+    tasks: { list: () => board.tasks, setStatus: () => {} },
+  })
+  const task = rootCard({ tags: [{ name: teamRootTag }] })
+  board.tasks.push(task)
+
+  assert.equal(handler(task, { trigger: 'manual' }), undefined)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(board.calls.length, 0, '未选档不应建任何卡')
+  assert.ok(logs.some(msg => /没有 P0-P4 档位标签/.test(msg)), '应提示主控显式选档')
+})
+
 test('带 DevFlow 标签且无子卡时，第一次拦下并接管本次启动', async () => {
   const board = fakeBoard()
   const { handler } = mount(board)
@@ -114,7 +135,7 @@ test('带 DevFlow 标签且无子卡时，第一次拦下并接管本次启动',
   assert.equal(board.calls.length, 0)
 })
 
-test('接管后按默认档建出子卡并把根卡交回看板启动', async () => {
+test('带显式档位标签的卡按该档建子卡并把根卡交回看板启动', async () => {
   const board = fakeBoard()
   const { handler, written } = mount(board)
   const task = rootCard()
@@ -124,15 +145,14 @@ test('接管后按默认档建出子卡并把根卡交回看板启动', async ()
   await new Promise(resolve => setTimeout(resolve, 0))
 
   const creates = board.calls.filter(call => call.action.kind === 'create')
-  // `DevFlow` 标签不带档位时走默认档（P2 改+验：开发 → 测试）
-  assert.equal(creates.length, rolesForPipeline(DEFAULT_PIPELINE).length)
+  // P2 标签显式选择改+验：开发 → 测试
+  assert.equal(creates.length, rolesForPipeline('P2').length)
   assert.equal(creates.length, 2)
   assert.deepEqual(
     creates.map(call => call.action.input.mode),
-    rolesForPipeline(DEFAULT_PIPELINE).map(role => role.preset),
+    rolesForPipeline('P2').map(role => role.preset),
   )
   assert.ok(creates.every(call => call.action.input.parentId === 'root-1'))
-  // 审核卡在默认档里不该出现：那正是要砍掉的成本
   assert.ok(!creates.some(call => call.action.input.mode === 'devflow-reviewer'))
 
   // the restart is the whole point: it is what makes the board force liangshen
@@ -351,7 +371,7 @@ test('启动失败后保留子卡，后续 Run 可直接启动原树', async () 
 
 test('建卡半途失败时保留已有阶段，重新运行可以续建', async () => {
   const board = fakeBoard()
-  // 让第二张子卡（测试卡，默认档 P2 的第二张）创建被拒
+  // 让第二张子卡（P2 的测试卡）创建被拒
   let refused = true
   const exploded = {
     ...board,

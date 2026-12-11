@@ -56,7 +56,7 @@ function fixture(pipeline = 'P4', mode = 'current-session') {
 }
 
 test('结果字段严格校验：缺字段、未知字段、无效路径和非法轮次均拒绝', () => {
-  for (const patch of [{ round: 3 }, { codeVersion: 'HEAD' }, { files: ['../secret'] }, { files: ['C:/secret'] },
+  for (const patch of [{ round: 0 }, { round: 4 }, { codeVersion: 'HEAD' }, { files: ['../secret'] }, { files: ['C:/secret'] },
     { files: ['src/app.js', 'src/app.js'] }, { unknown: true }, { pending: undefined }, { summary: '' }]) {
     assert.throws(() => validateStageResult(value('devflow-developer', patch), 'devflow-developer', 'P4'))
   }
@@ -111,7 +111,7 @@ test('角色子会话、普通会话和其他根卡不能越权读写结果', as
   assert.equal((await f.tool.execute({ action: 'record', rootTaskId: 'root', taskId: 'other', result: value('devflow-developer') }, f.exec)).ok, false)
 })
 
-test('返工后不能沿用首轮审核或测试，即使文件内容没有变化', async () => {
+test('返工后不能沿用上一轮审核或测试，即使文件内容没有变化；最多 3 轮', async () => {
   const f = fixture()
   for (const role of ['analyst', 'developer', 'reviewer', 'tester']) assert.equal((await f.record(role)).ok, true)
   assert.equal((await f.check()).ok, true)
@@ -121,7 +121,14 @@ test('返工后不能沿用首轮审核或测试，即使文件内容没有变�
   assert.equal((await f.record('tester')).ok, false)
   for (const role of ['reviewer', 'tester']) assert.equal((await f.record(role, { round: 2 })).ok, true)
   assert.equal((await f.check()).ok, true)
-  assert.equal((await f.record('developer', { round: 3 })).ok, false)
+  // 第 2 轮通过后再返工：第 3 轮合法，验证必须跟随 round 3。
+  assert.equal((await f.record('developer', { round: 3 })).ok, true)
+  assert.equal((await f.check()).ok, false)
+  assert.equal((await f.record('tester')).ok, false)
+  for (const role of ['reviewer', 'tester']) assert.equal((await f.record(role, { round: 3 })).ok, true)
+  assert.equal((await f.check()).ok, true)
+  // 第 3 轮之后没有第 4 轮：schema 直接拒绝。
+  assert.equal((await f.record('developer', { round: 4 })).ok, false)
 })
 
 test('验证后代码变化会阻止整体成功，旧版本验证不能冒充新版本', async () => {

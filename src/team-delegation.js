@@ -54,7 +54,7 @@ export function delegationContext(ctx) {
               if (!team) throw new Error('当前会话没有已授权的 DevFlow 协作，请先发送 /devflow-team。')
               if (!team.presets.includes(args.agent_preset)) throw new Error('必须选择当前流水线的角色预设，不能继承主控预设或增加阶段。')
               const sessionId = exec.agent.session.id ?? exec.agent.session.header?.id
-              const reservation = reserveCheckpointStage(team.board, team.rootTaskId, sessionId, args.agent_preset)
+              const reservation = reserveCheckpointStage(team.board, team.rootTaskId, sessionId, args.agent_preset, args.prompt)
               if (!reservation) return definition.execute(args, exec)
               let value
               try {

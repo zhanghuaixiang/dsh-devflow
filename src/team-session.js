@@ -45,6 +45,15 @@ export function sessionTeamIntegration(sessionId, executionBaseline = 0) {
   return { [SESSION_EXTENSION_ID]: { active: true, sessionId, executionBaseline } }
 }
 
+// Session id of an executing agent, tolerant to both header shapes the host
+// uses and to being handed either the exec object or the bare agent; anything
+// else counts as "no session".
+export function sessionIdOf(execOrAgent) {
+  const session = execOrAgent?.agent?.session ?? execOrAgent?.session
+  const id = session?.id ?? session?.header?.id
+  return typeof id === 'string' && id ? id : undefined
+}
+
 export function sessionOutcomeGuard(exec) {
   if (exec.name !== 'task_board_manage') return undefined
   const args = exec.arguments

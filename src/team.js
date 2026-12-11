@@ -8,6 +8,7 @@ import {
   currentSessionTeam,
   findSessionTeam,
   isSessionTeamActive,
+  sessionIdOf,
   sessionTeamIntegration,
   SESSION_DELEGATION_TOOL,
 } from './team-session.js'
@@ -83,7 +84,9 @@ export function teamPipelineOf(task) {
   const legacy = task?.prompt?.startsWith('需求原文：\n')
     ? task.prompt.match(/^流水线：(P[0-4]) /m)?.[1]
     : undefined
-  return tag ?? legacy ?? DEFAULT_PIPELINE
+  // No silent fallback: an untagged DevFlow card must be refused, not quietly
+  // expanded into a P2 tree the person never chose.
+  return tag ?? legacy ?? ''
 }
 
 export function findTeamRoleCard(children, role) {
@@ -117,7 +120,7 @@ export const TEAM_PIPELINES = {
   // default: the analyst stage mostly repeats the orchestrator's own
   // pre-dispatch exploration, so ordinary work starts here and upgrades only
   // when the requirement turns out to need a dedicated analysis stage.
-  P2: { label: '改+验', stages: ['devflow-developer', 'devflow-tester'], when: '≤3 个文件、改动明确、有可跑的测试（默认档）' },
+  P2: { label: '改+验', stages: ['devflow-developer', 'devflow-tester'], when: '≤3 个文件、改动明确、有可跑的测试' },
   // The default for ordinary multi-file work.
   P3: { label: '标准', stages: ['devflow-analyst', 'devflow-developer', 'devflow-tester'], when: '多文件、需要专门的分析阶段、不动架构与契约' },
   // Everything, for work that can break other people's code. This is the only
@@ -128,27 +131,16 @@ export const TEAM_PIPELINES = {
 }
 
 /**
- * The pipeline used when the caller names none.
+ * Resolve a pipeline name, tolerating lower case only.
  *
- * P2 rather than P3: the analyst stage re-explores what the orchestrator's own
- * pre-dispatch `grep`/`glob` pass already found (3-5 steps that can be passed
- * down as `notes`), and the measured cost of one extra cold session outweighs
- * the marginal analysis quality on ordinary multi-file work. P3/P4 remain one
- * explicit call away.
- */
-export const DEFAULT_PIPELINE = 'P2'
-
-/**
- * Resolve a pipeline name, tolerating lower case and an omitted value.
- *
- * An unknown value is reported rather than silently downgraded: a typo that
- * quietly built the expensive four-stage tree would be the worst outcome here.
+ * No implicit default: callers only reach here with a value the user or the
+ * orchestrator actually chose. An empty/unknown value is reported as an error
+ * rather than quietly expanded into a fixed stage tree.
  *
  * @returns `{ name, pipeline }` or `{ error }`.
  */
 export function resolvePipeline(name) {
   const raw = String(name ?? '').trim()
-  if (raw === '') return { name: DEFAULT_PIPELINE, pipeline: TEAM_PIPELINES[DEFAULT_PIPELINE] }
   const upper = raw.toUpperCase()
   const pipeline = TEAM_PIPELINES[upper]
   if (!pipeline) {
@@ -219,13 +211,6 @@ function deriveTitle(requirement) {
   return trimTo(cleaned || 'DevFlow 需求', 60)
 }
 
-/** The session id the board records as `initiator`, so a root card inherits its workspace. */
-function sessionIdOf(exec) {
-  const session = exec?.agent?.session
-  const id = session?.id ?? session?.header?.id
-  return typeof id === 'string' && id !== '' ? id : undefined
-}
-
 /**
  * Build one role card's prompt.
  *
@@ -247,7 +232,7 @@ function sessionIdOf(exec) {
  *   block is appended only when that pipeline has no `devflow-reviewer` stage
  *   (P2/P3), never on P4 where an independent reviewer reads the same diff.
  */
-function subtaskPrompt(role, index, { notes = '', pipeline = DEFAULT_PIPELINE } = {}) {
+function subtaskPrompt(role, index, { notes = '', pipeline = '' } = {}) {
   const lines = [
     `你是 DevFlow 团队的「${role.label}」角色（agent preset：${role.preset}）。`,
     '',
@@ -257,7 +242,10 @@ function subtaskPrompt(role, index, { notes = '', pipeline = DEFAULT_PIPELINE } 
     role.budget,
     '结构化交接：主控会传入 round 与 codeVersion。最终回复附 result JSON（round/codeVersion/verdict/review/decision/summary/files/pending/tests/issues），不能只给文字“通过”。tests 每项含 command、exitCode（无法取得时 null）、summary；issues 每项含 path、line、severity（blocking/important/suggestion）、message。保留全部路径、问题与未完成项，不编造退出码。分析 decision 为 change_required/no_changes，其余 not_applicable；仅审核角色及 P2/P3 测试填写 review: passed/changes_requested，其余 not_applicable。你只返回结果，由主控回填。',
   ]
-  if (role.preset === 'devflow-tester' && !rolesForPipeline(pipeline).some(item => item.preset === 'devflow-reviewer')) {
+  // Guard on a resolved pipeline: with no pipeline (''), `rolesForPipeline`
+  // returns [] and the `!some(...)` test would wrongly append the light-review
+  // section to a tester that no stage actually asked for.
+  if (role.preset === 'devflow-tester' && pipeline && !rolesForPipeline(pipeline).some(item => item.preset === 'devflow-reviewer')) {
     lines.push('', role.lightReview)
   }
   return lines.filter(line => line !== '').join('\n')
@@ -278,10 +266,15 @@ function subtaskPrompt(role, index, { notes = '', pipeline = DEFAULT_PIPELINE } 
  * `P0` is special-cased: it builds no cards, so the root prompt must say "do it
  * yourself" rather than describe a dispatch that has nothing to dispatch.
  */
-function rootPrompt(requirement, subtitle, { pipeline = DEFAULT_PIPELINE, roles, notes = '', delegationTool = SESSION_DELEGATION_TOOL, structured = true } = {}) {
+function rootPrompt(requirement, subtitle, { pipeline = '', roles, notes = '', delegationTool = SESSION_DELEGATION_TOOL, structured = true } = {}) {
   const chosen = resolvePipeline(pipeline)
-  const name = chosen.name ?? DEFAULT_PIPELINE
-  const pipelineLabel = chosen.pipeline?.label ?? TEAM_PIPELINES[DEFAULT_PIPELINE].label
+  // Every caller validates the pipeline before building a prompt; reaching here
+  // with an unresolvable one used to fall back to P0's label and render
+  // 「流水线：undefined 直做」 — a prompt that names no stage at all. Fail with
+  // the resolver's own message instead of emitting a prompt nobody can follow.
+  if (chosen.error) throw new Error(chosen.error)
+  const name = chosen.name
+  const pipelineLabel = chosen.pipeline.label
   // Roles must match the pipeline: a caller that passes `pipeline` but omits
   // `roles` must not silently get the four-role default — that produced a
   // prompt naming "P2 改+验" alongside a four-stage list the tree does not
@@ -433,6 +426,7 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
       + 'pipeline 决定建几张卡：P0 直做（0 张，自己在会话里做完）/ P1 只分析（1 张）/ P2 改+验（2 张）/ P3 标准（3 张）/ P4 全量（4 张）。'
       + '先判断需求属于哪一档再调用，不要一律用 P4。'
       + '只在用户显式发起（发送 /devflow-team 指令）时调用；'
+      + '同一需求在协作进行期间需要追问、定方案或重建/升档卡树时，可凭活跃协作直接续用，无需用户重发指令；'
       + '用户只是给了需求而没有显式发起时，不要调用，在本会话直接完成。',
     parameters: {
       type: 'object',
@@ -448,7 +442,7 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
         },
         resume: {
           type: 'boolean',
-          description: '仅 /devflow-team --resume <根卡 ID> 授权时为 true；读取持久化检查点，不新建或升档。',
+          description: '/devflow-team --resume <根卡 ID> 授权时为 true；当前会话持有活跃协作续用为 true。读取持久化检查点，不新建或升档。',
         },
         title: {
           type: 'string',
@@ -461,7 +455,7 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
             '必填，流水线档位——由你先判断这条需求需要几个阶段，不要一律选 P4。'
             + 'P0 直做（单文件小修、明确 bug、目标已定，不建子卡，你在本会话做完）/ '
             + 'P1 只分析（只要结论或影响面、不改代码）/ '
-            + 'P2 改+验（≤3 文件、改动明确、有测试；省略 pipeline 时的默认档）/ '
+            + 'P2 改+验（≤3 文件、改动明确、有测试）/ '
             + 'P3 标准（多文件、需要专门的分析阶段、不动架构与契约）/ '
             + 'P4 全量（跨模块、改接口契约、高风险）。'
             + '拿不准时选低一档：根卡启动前可以传 rootTaskId 补卡。',
@@ -491,6 +485,10 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
           const root = board.snapshot().tasks?.find(task => task.id === args.rootTaskId)
           const pipeline = teamPipelineOf(root)
           const roles = rolesForPipeline(pipeline)
+          // resume 只能续跑一个档位可识别的树；否则往下会给 rootPrompt 传空档位。
+          if (!TEAM_PIPELINES[pipeline]) {
+            return failed('unknown-root-pipeline', '原根卡没有可识别的流水线档位，无法按原阶段续跑；请重新发起需求。')
+          }
           const presetFailure = teamPresetFailure(getPresets, roles, { requireOrchestrator: false })
           if (presetFailure) return failed(presetFailure.reason, presetFailure.message)
           if (getDelegation && !getDelegation(exec)) throw new Error('当前会话派发入口不可用，请重载插件。')
@@ -522,13 +520,12 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
 
       const rawPipeline = String(args.pipeline ?? '').trim()
       if (!rawPipeline) {
-        // Refusing here rather than defaulting is deliberate: the whole point is
-        // that the orchestrator judges scope before spending four cold sessions.
-        // A silent default would recreate the unconditional four-stage flow.
+        // No default. The orchestrator chooses the stage after judging scope;
+        // this guard only catches the case where it failed to pass that choice.
         return failed(
           'missing-pipeline',
-          '必须显式选择流水线：P0 直做 / P1 只分析 / P2 改+验 / P3 标准 / P4 全量。'
-          + '先判断这条需求涉及几个文件、要不要改代码、有没有契约变更，再选最低够用的那一档。',
+          '缺少流水线档位：用户未指定时由主控判档后显式传入 pipeline（P0 直做 / P1 只分析 / P2 改+验 / P3 标准 / P4 全量）。'
+          + '不再有默认档，工具不会替主控选 P2。',
         )
       }
       const chosen = resolvePipeline(rawPipeline)
@@ -566,7 +563,15 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
       try {
         const active = currentSessionTeam(exec?.agent)
           ?? findSessionTeam(effectiveBoard, initiator)
-        if (active) return failed('session-busy', `当前会话正在执行根卡 ${active.rootTaskId ?? active.id}，请先回填并结束原协作。`)
+        // A fresh card (no targetId) in a session that already owns a
+        // different active collaboration is a real conflict. Rebuilding or
+        // upgrading the same root (targetId set) is the sanctioned steering
+        // path, so it passes through and the checks below apply. The WeakMap
+        // binding carries `rootTaskId`; a board task carries `id`.
+        const activeRootId = active?.rootTaskId ?? active?.id
+        if (active && (!targetId || activeRootId !== targetId)) {
+          return failed('session-busy', `当前会话正在执行根卡 ${activeRootId}，请先回填并结束原协作。`)
+        }
       } catch (error) {
         return failed('board-refused', `无法核对当前协作：${error?.message ?? error}`)
       }
@@ -588,10 +593,24 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
           return failed('invalid-root', '指定的卡不是可续建的 DevFlow 根卡。')
         }
         const children = (snapshot.tasks ?? []).filter(task => task.parentId === targetId)
-        if (isSessionTeamActive(root) || root.executions?.length || root.status === 'running' || children.some(task => task.executions?.length)) {
+        const ownsRoot = Boolean(
+          initiator
+          && (isSessionTeamActive(root) && root.integrations?.['devflow-session']?.sessionId === initiator
+            || (root.integrations?.['devflow-checkpoint'] || root.tags?.some(tag => tag.name === 'DevFlow'))
+              && root.executions?.at(-1)?.sessionId === initiator
+              && root.executions?.at(-1)?.endedAt === undefined),
+        )
+        if (!ownsRoot && (isSessionTeamActive(root) || root.executions?.length || root.status === 'running' || children.some(task => task.executions?.length))) {
           return failed('root-already-executed', '根卡或子卡已启动，不能原地升档或续建。')
         }
-        if (Number(pipeline[1]) < Number(teamPipelineOf(root)[1])) {
+        const original = teamPipelineOf(root)
+        // An untagged/legacy root resolves to '' — `Number('')[1]` is NaN, so the
+        // old comparison silently let any downgrade through. Treat a root with no
+        // resolvable tier as "unknown": refuse the upgrade rather than guess.
+        if (!TEAM_PIPELINES[original]) {
+          return failed('unknown-root-pipeline', `原根卡没有可识别的流水线档位，无法判断升降档；请重新发起需求。`)
+        }
+        if (Number(pipeline[1]) < Number(original[1])) {
           return failed('pipeline-downgrade', '不能在原根卡上降档。')
         }
         const input = teamCardInput(root.description)
@@ -762,7 +781,7 @@ export function createTeamEntryTool({ getBoard, getPresets, getDelegation, getRo
         rootPrompt(requirement, subtaskList(tasks), { pipeline, roles, notes, delegationTool: SESSION_DELEGATION_TOOL }),
         `根卡 ID：${rootTaskId}。每阶段派发前用 task_board_manage(move-running) 标记该子卡，结束后 devflow_result(record) 校验并回填；不能用普通摘要代替结构化结果。`,
         `完成所有阶段（含明确跳过项）后，用 task_board_manage(record-external-outcome) 回填根卡 ${rootTaskId} 的最终结果与汇总，initiatedBy 填当前会话 ${initiator}；这会释放看板防重复执行拦截。`,
-        '任何测试失败或审核需修改均不能记根卡成功；最多返工一次。取消或无法继续时，停止子 agent 后将根卡记录为 failed 并写明原因，不留运行中的卡。',
+        '任何测试失败或审核需修改均不能记根卡成功；最多返工两次。取消或无法继续时，停止子 agent 后将根卡记录为 failed 并写明原因，不留运行中的卡。',
       ].join('\n')
       return {
         ...base,
@@ -918,7 +937,7 @@ function markRootFailed(board, rootTaskId, initiator) {
  *   which cards exist, instead of reporting an empty tree over a partial one.
  * @returns the same `tasks` array, filled in dependency order.
  */
-export function createTeamSubtasks(board, { rootId, title, initiator, roles = TEAM_ROLES, notes = '', pipeline = DEFAULT_PIPELINE, tasks = [], existingTasks = [], refreshExisting = false }) {
+export function createTeamSubtasks(board, { rootId, title, initiator, roles = TEAM_ROLES, notes = '', pipeline = '', tasks = [], existingTasks = [], refreshExisting = false }) {
   for (const [index, role] of roles.entries()) {
     const cardTitle = trimTo(`${role.label} · ${title}`, 80)
     const reused = findTeamRoleCard(existingTasks, role)

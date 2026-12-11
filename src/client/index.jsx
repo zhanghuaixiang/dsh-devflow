@@ -19,7 +19,7 @@
  */
 
 /** cordis services `apply` requires (service names, not packages). */
-export const inject = ['slots', 'sessions', 'locale']
+export const inject = ['slots', 'sessions', 'locale', 'uiSession']
 
 const OVERLAY_SLOT = 'shell.overlay'
 const BADGE_ID = 'devflow-badge'
@@ -34,18 +34,21 @@ const OVERLAY = { slot: OVERLAY_SLOT, id: BADGE_ID }
  */
 export function apply(ctx) {
   // uiSession (UiSession service, rc.5): `.current` is a binding source —
-  // `{ value, listeners, getSnapshot, subscribe }` — whose value is
-  // `{ key: sessionId | undefined, ... }`. Reading it at apply time is
-  // safe because dsh.client.inject ordering loads dsh-client-ui-session
-  // first. Legacy hosts keep the badge, rendering unfiltered.
-  let sessionSource
-  try {
-    sessionSource = ctx.uiSession?.current ?? undefined
-  } catch {
-    sessionSource = undefined
+  // `{ value, getSnapshot, subscribe }` whose value is `{ key: sessionId |
+  // undefined, ... }`. Declaring `uiSession` in `inject` makes cordis start
+  // the service before this plugin applies; the source itself is re-read at
+  // slot-mount time (sessionProps) instead of being captured here, so a
+  // late-starting service is still picked up on the next mount.
+  const readSessionSource = () => {
+    try {
+      return ctx.uiSession?.current ?? undefined
+    } catch {
+      return undefined
+    }
   }
+  readSessionSource() // fail-soft probe: never throws even pre-service
 
-  const sessionProps = () => ({ sessionSource })
+  const sessionProps = () => ({ sessionSource: readSessionSource() })
 
   // --- Primary surface: right-sidebar tab (the agent-teams pattern). ---
   try {
@@ -126,7 +129,15 @@ function OverlayDevflowBadge({ sessionSource }) {
   return SessionBound({ sessionSource, Component: DevflowBadge })
 }
 
-/** Shared session-source subscription wrapper (string snapshot, store-safe). */
+/**
+ * Shared session-source subscription wrapper (string snapshot, store-safe).
+ *
+ * `uiSession.current` (rc.5) is a BindingSource: `{ value, getSnapshot,
+ * subscribe }` where `getSnapshot()` returns `.value` (the binding object,
+ * `{ key: sessionId | undefined, ... }`). Both shapes are honoured below;
+ * `subscribe` fires on every value swap, so useSyncExternalStore re-reads
+ * through the fresh `sessionSource` prop on each notification.
+ */
 function SessionBound({ sessionSource, Component }) {
   const { createElement, useMemo, useSyncExternalStore } = require('react')
 
@@ -139,7 +150,10 @@ function SessionBound({ sessionSource, Component }) {
   ), [sessionSource])
   const getSnapshot = useMemo(() => () => {
     try {
-      return sessionSource?.getSnapshot?.()?.key
+      // BindingSource shape (rc.5): value lives on `.value`; a legacy
+      // getSnapshot()-returning source is still honoured when present.
+      const value = sessionSource?.value ?? sessionSource?.getSnapshot?.()
+      return value?.key
     } catch {
       return undefined
     }

@@ -92,6 +92,39 @@ test('检查点阶段状态优先于卡片列状态（在途 running）', () => 
   assert.equal(team.phase, 'active')
 })
 
+test('摘要取自派发时的 dispatchPrompt，各阶段互不相同', () => {
+  const checkpoint = checkpointIntegration()
+  checkpoint.stages['dev-1'] = { role: 'devflow-developer', status: 'running', round: 1,
+    codeVersion: 'sha256:' + 'cd'.repeat(32), subagentName: 'df-a1b2c3-dev-1-1-abcdef', subagentOwnerSessionId: 'sub-1',
+    dispatchedAt: 1234,
+    dispatchPrompt: '需求编号：BASE-X-001\n你是开发，负责落地。\n本阶段（第 2 阶段）：实现悬浮徽章的拖拽与位置记忆。\n\n上一阶段的结论：\n面板路由已按 auth-required 收口，投影结构定稿。\n' }
+  checkpoint.stages['test-1'] = { role: 'devflow-tester', status: 'pending', round: 1,
+    codeVersion: '', subagentName: '', subagentOwnerSessionId: '',
+    dispatchPrompt: '需求编号：BASE-X-001\n你是测试，负责验收。\n本阶段（第 3 阶段）：验证徽章归档与耗时统计。\n' }
+  const tasks = [
+    devflowRoot({ integrations: { 'devflow-results': resultsIntegration(), 'devflow-checkpoint': checkpoint } }),
+    stageTask({ id: 'dev-1', mode: 'devflow-developer' }),
+    stageTask({ id: 'test-1', mode: 'devflow-tester' }),
+  ]
+  const team = collectDevflowTeams({ snapshot: () => ({ tasks }) }).teams[0]
+  const devStage = team.stages.find(stage => stage.taskId === 'dev-1')
+  const testStage = team.stages.find(stage => stage.taskId === 'test-1')
+  assert.equal(devStage.prompt.includes('实现悬浮徽章的拖拽与位置记忆'), true, 'stage.prompt 用派发 prompt 而非卡片 prompt')
+  assert.equal(devStage.dispatchedAt, 1234)
+  const briefs = team.members.filter(member => member.name !== 'captain').map(member => member.taskBrief)
+  const devBrief = briefs.find(brief => brief?.includes('面板路由已按 auth-required 收口')) ?? team.stages.find(stage => stage.taskId === 'dev-1').prompt
+  const testBrief = briefs.find(brief => brief?.includes('验证徽章归档与耗时统计')) ?? team.stages.find(stage => stage.taskId === 'test-1').prompt
+  assert.equal(devBrief, '面板路由已按 auth-required 收口，投影结构定稿。', '优先取上一阶段结论的信息行')
+  assert.equal(testBrief, '验证徽章归档与耗时统计。', '无结论时取本阶段使命')
+  assert.notEqual(devBrief, testBrief, '两个阶段摘要不同')
+})
+
+test('无 dispatchPrompt 的历史团队摘要回退到卡片标题短语', () => {
+  const tasks = [devflowRoot(), stageTask({ title: '代码开发 · BASE-Y-002 实现看板面板' })]
+  const team = collectDevflowTeams({ snapshot: () => ({ tasks }) }).teams[0]
+  assert.equal(team.tasks[0].taskBrief.includes('实现看板面板'), true)
+})
+
 test('损坏的检查点让根卡带 brokenCheckpoint，其余团队照常投影', () => {
   const tasks = [
     devflowRoot({ id: 'bad', integrations: { 'devflow-results': resultsIntegration(), 'devflow-checkpoint': { schemaVersion: 1, workflowId: 'bad' } } }),

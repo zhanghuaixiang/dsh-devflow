@@ -89,7 +89,12 @@ export function createBoardEntryExtension({ getBoard, getPresets, log } = {}) {
         if (pending.has(task.id)) return { kind: 'external' }
         const pipeline = teamPipelineOf(task)
         const roles = rolesForPipeline(pipeline)
-        if (!roles.length) return undefined
+        if (!roles.length) {
+          if (!pipeline) {
+            say(`看板卡「${task.title}」带 DevFlow 标签但没有 P0-P4 档位标签，未展开子卡；请主控显式加一个档位标签（P0 直做 / P1 分析 / P2 改验 / P3 标准 / P4 全量）。`)
+          }
+          return undefined
+        }
 
         const presetFailure = teamPresetFailure(getPresets, roles)
         try {

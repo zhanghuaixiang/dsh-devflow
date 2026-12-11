@@ -108,7 +108,7 @@ export async function resumeTeam(args, exec, {
     formatPrompt(root, stages),
     `当前代码版本：${version.codeVersion}`,
     `恢复计划：${JSON.stringify(plans)}`,
-    'reuse 直接带入已保存 result；pending 按依赖派发；wait 等已有 Agent，不重派；recover-result 回原子会话取最终结果并记录，不能直接重做；unknown 阻塞并核对原会话，不猜测已停止；blocked/stale 如实汇报，按原有最多一次返工规则处理，不能自动覆盖过期结果。',
+    'reuse 直接带入已保存 result；pending 按依赖派发；wait 等已有 Agent，不重派；recover-result 回原子会话取最终结果并记录，不能直接重做；unknown 阻塞并核对原会话，不猜测已停止；blocked/stale 如实汇报，按原有最多两次返工规则处理，不能自动覆盖过期结果。',
     '每次派发统一用 devflow_subagent，它在原生派发前写检查点，并保存原生返回的子 Agent 名称。新协议看板入口也先 snapshot，再使用该工具。',
     keepBoard ? '仍为看板主控，完成 check 后由宿主结算根卡。' : `完成 check 后回填根卡最终结果，initiatedBy 填 ${sessionId}。`,
   ].join('\n')

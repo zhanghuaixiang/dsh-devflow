@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto'
-import { collectDevflowTeams } from './team-board-state.js'
+import { createHash, randomUUID } from 'node:crypto'
+import { collectDevflowTeams, RESULT_INTEGRATION } from './team-board-state.js'
 
 /**
  * Read-only DevFlow activity route for the web panel (Part 1, host side).
@@ -9,14 +9,36 @@ import { collectDevflowTeams } from './team-board-state.js'
  * - The board may be the real task board service or the local ledger; the
  *   caller hands us `getBoardWithFallback`, so the panel works identically in
  *   board-less workspaces (`source` in the payload says which one answered).
- * - DevFlow has no confirm/consent phase, so the panel is strictly read-only:
- *   one exact GET route, no POST surface, nothing that can call `apply`.
+ * - Almost strictly read-only: one exact GET route for the projection, plus a
+ *   single archive action (POST `/archive`, same auth gate) that the floating
+ *   badge exposes so the user can clear historical teams from the panel. It
+ *   never deletes ledger data — it stamps `archivedAt` on the root card,
+ *   which `collectDevflowTeams` already filters out.
  * - Headless / webless profiles must keep booting: the route binds lazily and
  *   silently stays absent when no web server or connection gate appears.
  */
 
 const WEB_SERVER_KEYS = ['webServer', 'httpServer']
 const ROUTE_PATH = '/plugins/dsh-ics-devflow/state'
+const ARCHIVE_PATH = '/plugins/dsh-ics-devflow/archive'
+
+/** Read one bounded JSON body; any oddity fails the request. */
+function readJsonBody(req, limit = 4096) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    req.on('data', chunk => {
+      size += chunk.length
+      if (size > limit) { reject(new Error('body too large')); req.destroy(); return }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) }
+      catch (error) { reject(error) }
+    })
+    req.on('error', reject)
+  })
+}
 
 /** Weak ETag on the exact bytes; conditional GET answers 304. HEAD sends headers only. */
 function writeJsonWithEtag(req, res, body) {
@@ -94,6 +116,19 @@ function tryGet(ctx, name) {
   }
 }
 
+/** The archive action must only stamp cards the projection would have shown:
+    a DevFlow-tagged root carrying one of the DevFlow integrations. Mirrors
+    the root filter in collectDevflowTeams. */
+function hasDevflowMarker(task) {
+  return task.integrations?.[RESULT_INTEGRATION]?.schemaVersion === 1
+    || task.integrations?.['devflow-checkpoint'] !== undefined
+}
+
+/** Request id for the ledger apply; unique enough per archive click. */
+function randomId() {
+  return `panel-${randomUUID().slice(0, 12)}`
+}
+
 /**
  * Aggregate DevFlow teams across every registered workspace.
  *
@@ -130,6 +165,34 @@ async function collectAcrossWorkspaces(ctx, board, getBoard, query) {
 }
 
 /**
+ * Find the board that actually owns a DevFlow root, mirroring
+ * collectAcrossWorkspaces: a real task board is process-global, but local
+ * ledgers are per-workspace, so the team the badge shows may live in any
+ * workspace's ledger rather than the caller's default board.
+ */
+async function findBoardForRoot(ctx, board, getBoard, rootTaskId) {
+  if (board && board.source !== 'local-file') return board
+  const check = candidate => {
+    const root = candidate?.snapshot?.().tasks?.find(task => task.id === rootTaskId)
+    return root && !root.parentId && !root.archivedAt && hasDevflowMarker(root) ? candidate : undefined
+  }
+  const direct = check(board)
+  if (direct) return direct
+  const registry = WORKSPACE_KEYS.map(key => tryGet(ctx, key)).find(Boolean)
+  const list = typeof registry?.list === 'function' ? registry.list() : undefined
+  for (const workspace of Array.isArray(list) ? list : []) {
+    if (typeof workspace?.path !== 'string') continue
+    try {
+      const found = check(await getBoard(workspace.path))
+      if (found) return found
+    } catch {
+      // An unreadable workspace ledger costs only that workspace's chance.
+    }
+  }
+  return undefined
+}
+
+/**
  * Install the DevFlow state route.
  *
  * @param {object} ctx plugin context (cordis); needs `get` for service lookup
@@ -142,6 +205,7 @@ async function collectAcrossWorkspaces(ctx, board, getBoard, query) {
  */
 export function installDevflowWebPanel(ctx, getBoard) {
   let disposeRoute
+  let disposeArchive
   let webRegistered = false
 
   const registerWebSurface = () => {
@@ -188,6 +252,56 @@ export function installDevflowWebPanel(ctx, getBoard) {
       try { registered?.() } catch { /* already disposed by context teardown */ }
     }
     ctx.effect?.(() => disposeRoute, 'devflow: state route')
+
+    // Archive action for the floating badge's history list. Same auth gate as
+    // the state route; only stamps `archivedAt` on the DevFlow root card, so
+    // the projection drops the team while the ledger history stays intact.
+    let archiveRegistered
+    try {
+      archiveRegistered = webServer.register({
+        kind: 'exact',
+        path: ARCHIVE_PATH,
+        handler: async (req, res) => {
+          if (req.method !== 'POST') {
+            res.writeHead(405, { allow: 'POST', 'cache-control': 'no-store' })
+            res.end()
+            return
+          }
+          try {
+            const body = await readJsonBody(req)
+            const rootTaskId = typeof body?.rootTaskId === 'string' ? body.rootTaskId.trim() : ''
+            if (!rootTaskId) {
+              res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+              res.end(JSON.stringify({ error: 'rootTaskId is required' }))
+              return
+            }
+            const board = await findBoardForRoot(ctx, await getBoard(), getBoard, rootTaskId)
+            if (!board) {
+              res.writeHead(404, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+              res.end(JSON.stringify({ error: 'team not found' }))
+              return
+            }
+            board.apply(randomId(), { kind: 'update', taskId: rootTaskId, patch: { archivedAt: Date.now() } }, 'devflow-panel')
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+            res.end(JSON.stringify({ ok: true, rootTaskId }))
+          } catch (error) {
+            ctx.logger?.warn?.(`devflow: archive route failed: ${String(error?.message ?? error)}`)
+            res.writeHead(500, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+            res.end(JSON.stringify({ error: 'archive failed' }))
+          }
+        },
+      })
+      disposeArchive = () => {
+        try { archiveRegistered?.() } catch { /* already disposed by context teardown */ }
+      }
+      // effect(callback, label) runs the callback NOW and keeps its return
+      // value as the disposer — passing disposeArchive itself would unregister
+      // the route the instant activation finishes (the "delete brings the card
+      // back" regression). The arrow defers it, mirroring the state route.
+      ctx.effect?.(() => disposeArchive, 'devflow: archive route')
+    } catch (error) {
+      ctx.logger?.warn?.(`devflow: archive route registration failed: ${String(error?.message ?? error)}`)
+    }
   }
 
   registerWebSurface()
@@ -199,6 +313,8 @@ export function installDevflowWebPanel(ctx, getBoard) {
   return () => {
     disposeRoute?.()
     disposeRoute = undefined
+    disposeArchive?.()
+    disposeArchive = undefined
     webRegistered = false
   }
 }

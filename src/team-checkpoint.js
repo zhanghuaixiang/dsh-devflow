@@ -22,14 +22,14 @@ export function checkpointOf(root) {
     || !Number.isSafeInteger(value.revision) || value.revision < 1
     || !['ready', 'active', 'ready-to-finish'].includes(value.phase)
     || !['board', 'current-session'].includes(value.executionMode) || !validVersion(value.codeVersion)
-    || ![1, 2].includes(value.round) || typeof value.ownerSessionId !== 'string'
+    || ![1, 2, 3].includes(value.round) || typeof value.ownerSessionId !== 'string'
     || value.runId !== `workflow:${value.workflowId}`
     || !value.stages || typeof value.stages !== 'object' || Array.isArray(value.stages)) {
     throw new Error('协作检查点损坏或版本不支持，不能自动恢复。')
   }
   for (const stage of Object.values(value.stages)) {
     if (!stage || !['pending', 'starting', 'running', 'uncertain', 'passed', 'failed', 'blocked'].includes(stage.status)
-      || ![1, 2].includes(stage.round) || stage.round > value.round
+      || ![1, 2, 3].includes(stage.round) || stage.round > value.round
       || !['devflow-analyst', 'devflow-developer', 'devflow-reviewer', 'devflow-tester'].includes(stage.role)
       || typeof stage.subagentName !== 'string' || !validVersion(stage.codeVersion)
       || (stage.subagentName && (typeof stage.subagentOwnerSessionId !== 'string' || !stage.subagentOwnerSessionId))
@@ -61,7 +61,7 @@ export function checkpointStages(tasks, rootTaskId) {
   return tasks.filter(task => task.parentId === rootTaskId && !task.archivedAt)
 }
 
-export function reserveCheckpointStage(board, rootTaskId, sessionId, role) {
+export function reserveCheckpointStage(board, rootTaskId, sessionId, role, dispatchPrompt) {
   const root = board.snapshot().tasks?.find(task => task.id === rootTaskId)
   const checkpoint = checkpointOf(root)
   if (!checkpoint) return undefined // Historical teams keep their original dispatch contract.
@@ -85,7 +85,7 @@ export function reserveCheckpointStage(board, rootTaskId, sessionId, role) {
     round = 1
   } else if (role === 'devflow-developer' && stage.status !== 'pending') {
     round = stage.round + 1
-    if (round > 2) throw new Error('已用完一次返工，不能重新启动开发。')
+    if (round > 3) throw new Error('已用完两次返工，不能重新启动开发。')
   } else if (role === 'devflow-reviewer' || role === 'devflow-tester') {
     if (developer?.status !== 'passed' || developer.codeVersion !== checkpoint.codeVersion) throw new Error('没有与当前代码一致的通过开发结果。')
     round = developer.round
@@ -95,7 +95,15 @@ export function reserveCheckpointStage(board, rootTaskId, sessionId, role) {
   }
   const name = `df-${checkpoint.workflowId.slice(0, 6)}-${role.replace('devflow-', '').slice(0, 5)}-${round}-${randomUUID().slice(0, 6)}`
   checkpoint.stages[taskId] = { ...stage, status: 'starting', round, codeVersion: checkpoint.codeVersion,
-    subagentName: name, subagentOwnerSessionId: sessionId }
+    subagentName: name, subagentOwnerSessionId: sessionId,
+    // Wall-clock dispatch time: the ledger's execution row is appended at
+    // back-fill (record) time, so without this the panel's stage duration
+    // is always 0s. The back-fill adopts it as the execution start.
+    dispatchedAt: Date.now(),
+    // The prompt the orchestrator actually sent for this stage (needs text +
+    // upstream conclusions + card contract), bounded for the panel popup.
+    dispatchPrompt: typeof dispatchPrompt === 'string' && dispatchPrompt.trim()
+      ? dispatchPrompt.trim().slice(0, 4000) : '' }
   checkpoint.round = Math.max(checkpoint.round, round)
   checkpoint.phase = 'active'
   writeCheckpoint(board, rootTaskId, checkpoint, sessionId)
@@ -137,18 +145,22 @@ export function updateCheckpointResult(board, rootTaskId, taskId, sessionId, val
 export function continueCheckpointDeveloper(board, rootTaskId, taskId, sessionId, codeVersion) {
   const checkpoint = checkpointOf(board.snapshot().tasks?.find(task => task.id === rootTaskId))
   const stage = checkpoint?.stages[taskId]
+  const MAX_ROUND = 3
   if (checkpoint?.ownerSessionId !== sessionId || stage?.role !== 'devflow-developer'
-    || !['passed', 'failed', 'blocked'].includes(stage.status) || stage.round !== 1
+    || !['passed', 'failed', 'blocked'].includes(stage.status) || stage.round >= MAX_ROUND
     || !stage.subagentName || stage.subagentOwnerSessionId !== sessionId) {
-    throw new Error('不能续聊返工：需本主控的原开发会话、已回填首轮结果且尚未返工。')
+    throw new Error('不能续聊返工：需本主控的原开发会话、已回填结果且未用完返工轮次。')
   }
   if (Object.values(checkpoint.stages).some(item => ['starting', 'running', 'uncertain'].includes(item.status))) {
     throw new Error('仍有在途 Agent，不能续聊开发修改代码。')
   }
-  checkpoint.stages[taskId] = { ...stage, status: 'running', round: 2, codeVersion }
-  checkpoint.round = 2
+  // Rework re-times the stage: the panel ticks from the new dispatch, not
+  // from the original round-1 dispatch.
+  const nextRound = stage.round + 1
+  checkpoint.stages[taskId] = { ...stage, status: 'running', round: nextRound, codeVersion, dispatchedAt: Date.now() }
+  checkpoint.round = nextRound
   checkpoint.codeVersion = codeVersion
   checkpoint.phase = 'active'
   writeCheckpoint(board, rootTaskId, checkpoint, sessionId)
-  return { subagentName: stage.subagentName, round: 2, codeVersion }
+  return { subagentName: stage.subagentName, round: nextRound, codeVersion }
 }

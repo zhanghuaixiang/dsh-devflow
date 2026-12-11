@@ -15,7 +15,7 @@ export const STAGE_RESULT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    round: { type: 'integer', enum: [1, 2] },
+    round: { type: 'integer', enum: [1, 2, 3] },
     codeVersion: { type: 'string' },
     verdict: { type: 'string', enum: ['passed', 'failed', 'blocked'] },
     review: { type: 'string', enum: ['passed', 'changes_requested', 'not_applicable'] },
@@ -73,7 +73,7 @@ function keys(value, expected) {
 export function validateStageResult(value, role, pipeline) {
   assert(ROLES.includes(role), '未知阶段角色。')
   assert(keys(value, STAGE_RESULT_SCHEMA.required), '阶段结果字段不完整或包含未知字段。')
-  assert([1, 2].includes(value.round), 'round 只能是 1 或 2，最多返工一次。')
+  assert([1, 2, 3].includes(value.round), 'round 只能是 1、2 或 3，最多返工两次。')
   assert(/^sha256:[a-f0-9]{64}$/.test(value.codeVersion), 'codeVersion 必须来自 devflow_result(snapshot)，不能自行编造。')
   assert(['passed', 'failed', 'blocked'].includes(value.verdict), 'verdict 不合法。')
   assert(['passed', 'changes_requested', 'not_applicable'].includes(value.review), 'review 不合法。')
@@ -246,7 +246,7 @@ export function createTeamResultTool({ getBoard, getRoot, getVersion = workspace
         context = coordinator(board, args.rootTaskId, exec)
         if (args.action === 'continue') {
           const continuation = continueCheckpointDeveloper(board, context.root.id, args.taskId, context.sessionId, version.codeVersion)
-          return { ok: true, message: '已先保存第 2 轮检查点，再用 send_message 向原开发 Agent 发送返工指令。', ...continuation }
+          return { ok: true, message: '已先保存下一轮检查点，再用 send_message 向原开发 Agent 发送返工指令。', ...continuation }
         }
         if (args.action === 'snapshot') {
           const checkpoint = checkpointOf(context.root)
@@ -311,6 +311,14 @@ export function createTeamResultTool({ getBoard, getRoot, getVersion = workspace
         const current = saved.tasks?.find(item => item.id === task.id)
         const execution = current?.executions?.at(-1)
         assert(execution?.id && execution.endedAt !== undefined, '看板未确认阶段执行记录。')
+        // The ledger appends the execution row at back-fill time, so its own
+        // startedAt ≈ endedAt (duration 0s). The checkpoint recorded the real
+        // wall-clock dispatch time — adopt it as the execution start.
+        const dispatchedAt = checkpoint?.stages?.[task.id]?.dispatchedAt
+        if (Number.isFinite(dispatchedAt) && dispatchedAt < execution.endedAt) {
+          board.apply(randomUUID(), { kind: 'update', taskId: task.id, patch: { executions: current.executions.map((row, index) =>
+            index === current.executions.length - 1 ? { ...row, startedAt: dispatchedAt } : row) } }, context.sessionId)
+        }
         // The real ledger replaces the integrations container wholesale, so the
         // previous container is spread in explicitly; the local-file fallback
         // applies the same patch merge.
@@ -350,7 +358,7 @@ export function createCheckpointDelegationGuard(getBoard) {
     if (exec.name === 'send_message') {
       const stage = Object.values(checkpoint.stages).find(item => item.subagentName === exec.arguments?.agent)
       return stage && ['passed', 'failed', 'blocked'].includes(stage.status)
-        ? '已结束的阶段不能直接续聊修改代码；开发返工先 devflow_result(continue) 保存第 2 轮检查点。' : undefined
+        ? '已结束的阶段不能直接续聊修改代码；开发返工先 devflow_result(continue) 保存下一轮检查点。' : undefined
     }
     return '检查点团队统一使用 devflow_subagent 派发，以保存子 Agent 标识；不要绕过持久化派发。'
   }

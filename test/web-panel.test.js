@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { installDevflowWebPanel } from '../src/web-panel.js'
 import { createLocalBoardLedger } from '../src/local-board.js'
+import { Readable } from 'node:stream'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -237,6 +238,25 @@ test('disposer 注销路由', async () => {
   }
 })
 
+test('cordis effect 立即执行回调后两条路由仍在线（archive 自注销回归）', async () => {
+  const { root, board } = boardFixture()
+  try {
+    const server = fakeWebServer()
+    // Cordis 语义：effect(fn, label) 立刻调用 fn 并把返回值当清理函数。
+    // archive 路由曾把 disposeArchive 本身传给 effect，注册完立刻被注销。
+    const ctx = fakeCtx({ webServer: server, connection: admittingGate })
+    ctx.effect = fn => fn()
+    installDevflowWebPanel(ctx, async () => board)
+    assert.equal(server.routes.has('/plugins/dsh-ics-devflow/state'), true, 'state 路由在线')
+    assert.equal(server.routes.has('/plugins/dsh-ics-devflow/archive'), true, 'archive 路由在线')
+    const res = fakeRes()
+    await server.dispatch(fakePostReq({ rootTaskId: 'root-1' }, { url: '/plugins/dsh-ics-devflow/archive' }), res)
+    assert.equal(res.statusCode, 200, `archive 请求应到达 handler，实际 ${res.statusCode}`)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('?session= 透传到投影（无匹配 → 空列表 + unmatched）', async () => {
   const { root, board } = boardFixture()
   try {
@@ -322,4 +342,106 @@ test('真实看板模式不做工作区遍历（看板本身是全局的）', as
   assert.equal(res.statusCode, 200)
   assert.deepEqual(JSON.parse(res.body), { source: 'task-board', teams: [] })
   assert.equal(Object.keys(calls).length >= 0, true)
+})
+
+/** POST request double carrying a JSON body via node streams. */
+function fakePostReq(body, { url = '/plugins/dsh-ics-devflow/archive' } = {}) {
+  const payload = Buffer.from(JSON.stringify(body ?? {}))
+  const req = Readable.from([payload])
+  req.method = 'POST'
+  req.url = url
+  req.headers = { 'content-type': 'application/json', 'content-length': String(payload.length) }
+  return req
+}
+
+test('归档路由：POST + auth 打 archivedAt，投影不再返回该团队', async () => {
+  const { root, board } = boardFixture()
+  try {
+    const server = fakeWebServer()
+    const ctx = fakeCtx({ webServer: server, connection: admittingGate })
+    installDevflowWebPanel(ctx, async () => board)
+    assert.equal(server.routes.has('/plugins/dsh-ics-devflow/archive'), true)
+
+    // Unauthenticated request fails closed before touching the board.
+    const denied = fakeRes()
+    const deniedServer = fakeWebServer()
+    const deniedCtx = fakeCtx({ webServer: deniedServer })
+    installDevflowWebPanel(deniedCtx, async () => board)
+    await deniedServer.dispatch(fakePostReq({ rootTaskId: 'root-1' }), denied)
+    assert.equal(denied.statusCode, 503)
+    assert.equal(board.snapshot().tasks.find(task => task.id === 'root-1').archivedAt, undefined)
+
+    const res = fakeRes()
+    await server.dispatch(fakePostReq({ rootTaskId: 'root-1' }), res)
+    assert.equal(res.statusCode, 200)
+    assert.deepEqual(JSON.parse(res.body), { ok: true, rootTaskId: 'root-1' })
+    assert.ok(board.snapshot().tasks.find(task => task.id === 'root-1').archivedAt > 0, '根卡带 archivedAt')
+    assert.equal(board.snapshot().tasks.find(task => task.id === 'analyst-1').archivedAt, undefined, '子卡不受影响')
+
+    const after = fakeRes()
+    await server.dispatch(fakeReq(), after)
+    const projection = JSON.parse(after.body)
+    assert.deepEqual(projection.teams, [], '归档后投影不再包含该团队')
+    assert.equal(projection.source, 'local-file')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('归档路由：缺 rootTaskId 400、未知团队 404、GET 方法 405', async () => {
+  const { root, board } = boardFixture()
+  try {
+    const server = fakeWebServer()
+    const ctx = fakeCtx({ webServer: server, connection: admittingGate })
+    installDevflowWebPanel(ctx, async () => board)
+
+    const missing = fakeRes()
+    await server.dispatch(fakePostReq({}), missing)
+    assert.equal(missing.statusCode, 400)
+
+    const unknown = fakeRes()
+    await server.dispatch(fakePostReq({ rootTaskId: 'nope' }), unknown)
+    assert.equal(unknown.statusCode, 404)
+
+    const wrongMethod = fakeRes()
+    await server.dispatch(fakeReq({ url: '/plugins/dsh-ics-devflow/archive' }), wrongMethod)
+    assert.equal(wrongMethod.statusCode, 405)
+    assert.equal(wrongMethod.headers.allow, 'POST')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('归档路由跨 workspace：团队在 registry 账本里也能归档', async () => {
+  const rootA = mkdtempSync(join(tmpdir(), 'devflow-ws-arc-'))
+  try {
+    const boardA = createLocalBoardLedger(rootA)
+    boardA.apply('r1', { kind: 'create', id: 'root-A', input: {
+      title: 'A 工作区协作', tags: [{ name: 'DevFlow' }, { name: 'P1' }],
+      integrations: { 'devflow-results': { schemaVersion: 1 } },
+    } }, 'session-A')
+    const server = fakeWebServer()
+    const ctx = fakeCtx({ webServer: server, connection: admittingGate })
+    // 默认 board 是空的（团队不在默认账本），registry 指向 A 工作区
+    ctx.get = name => {
+      if (name === 'webServer') return server
+      if (name === 'connection') return admittingGate
+      if (name === 'workspaceRegistry') return { list: () => [{ path: rootA, title: '工作区 A' }] }
+      return undefined
+    }
+    const emptyBoard = createLocalBoardLedger(mkdtempSync(join(tmpdir(), 'devflow-empty-')))
+    installDevflowWebPanel(ctx, async workspacePath => workspacePath === undefined ? emptyBoard : createLocalBoardLedger(workspacePath))
+
+    const res = fakeRes()
+    await server.dispatch(fakePostReq({ rootTaskId: 'root-A' }), res)
+    assert.equal(res.statusCode, 200, `预期归档成功，实际 ${res.statusCode}: ${res.body}`)
+    assert.ok(boardA.snapshot().tasks.find(task => task.id === 'root-A').archivedAt > 0)
+
+    // 归档后再走一遍投影（GET），团队应消失
+    const after = fakeRes()
+    await server.dispatch(fakeReq(), after)
+    assert.deepEqual(JSON.parse(after.body).teams, [])
+  } finally {
+    rmSync(rootA, { recursive: true, force: true })
+  }
 })

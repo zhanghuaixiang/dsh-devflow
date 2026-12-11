@@ -306,7 +306,7 @@ test('两次并行开发派发只有一次进入原生；P4 审核和测试仍�
   assert.equal(p4.nativeCalls(), 4)
 })
 
-test('检查点返工轮次严格递增，已通过阶段不重复派发且最多两轮开发', async () => {
+test('检查点返工轮次严格递增，已通过阶段不重复派发且最多三轮开发', async () => {
   const f = await fixture()
   await f.delegate('developer')
   await f.record('developer')
@@ -315,6 +315,12 @@ test('检查点返工轮次严格递增，已通过阶段不重复派发且最�
   await assert.rejects(f.delegate('tester'), /已通过/)
   await f.delegate('developer')
   assert.equal(f.cp().round, 2)
+  await f.record('developer')
+  await f.delegate('tester')
+  assert.equal((await f.record('tester')).ok, true)
+  // 第 2 轮后仍可进入第 3 轮；第 3 轮之后才是终点。
+  await f.delegate('developer')
+  assert.equal(f.cp().round, 3)
   await f.record('developer')
   await f.delegate('tester')
   assert.equal((await f.record('tester')).ok, true)

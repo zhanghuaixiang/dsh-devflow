@@ -1,5 +1,7 @@
 import { checkpointOf } from './team-checkpoint.js'
 import { RESULT_INTEGRATION, stageRecord } from './team-result.js'
+
+export { RESULT_INTEGRATION }
 import { TEAM_ROLES } from './team.js'
 
 /**
@@ -90,6 +92,15 @@ function projectStage(task, checkpoint, runId) {
     round: checkpointStage?.round ?? record?.round,
     subagentName: checkpointStage?.subagentName ?? '',
     codeVersion: checkpointStage?.codeVersion ?? record?.codeVersion ?? '',
+    // Wall-clock dispatch time (epoch ms) from the checkpoint — lets the
+    // panel tick a live elapsed time while the stage is running.
+    dispatchedAt: checkpointStage?.dispatchedAt,
+    // What the orchestrator actually sent for this stage, recorded at dispatch
+    // time in the checkpoint. Falls back to the role card's static prompt for
+    // teams dispatched before this field existed.
+    prompt: checkpointStage?.dispatchPrompt || (typeof task.prompt === 'string' && task.prompt.trim()
+      ? task.prompt.trim().slice(0, 2000)
+      : undefined),
     result: record ?? undefined,
     executions: (Array.isArray(task.executions) ? task.executions : []).slice(-EXECUTION_TAIL).map(projectExecution),
   }
@@ -112,7 +123,11 @@ function projectTeam(root, tasks) {
     round: checkpoint?.round,
     revision: checkpoint?.revision,
     ownerSessionId: checkpoint?.ownerSessionId ?? root.integrations?.['devflow-session']?.sessionId ?? '',
-    startedAt: root.createdAt ?? root.startedAt,
+    // Team ordering feeds off this: the ledger never persists createdAt on
+    // root cards (verified against real 0.11.x ledgers), so the checkpoint's
+    // startedAt is the only reliable start-time source. Historic teams
+    // without one fall back to ledger order in the client sort.
+    startedAt: root.createdAt ?? root.startedAt ?? checkpoint?.startedAt,
     updatedAt: checkpoint ? undefined : root.updatedAt,
     checkpointUpdatedAt: checkpoint?.updatedAt,
     brokenCheckpoint: broken,
@@ -145,16 +160,59 @@ function stageActivity(stage) {
   return ['starting', 'running', 'uncertain'].includes(stage.status) ? 'working' : 'idle'
 }
 
+/** Prompt boilerplate that carries no task identity — briefs must skip it. */
+const BRIEF_BOILERPLATE = /^(需求编号|需求原文|根卡|背景|验收|交付|注意|约束)\s*[:：]/
+const BRIEF_SKIP = /^(你是|结构化交接|工具调用预算|上一阶段|本阶段|最终回复|保留全部|只返回结果)/
+
+/** First line that actually says something (not boilerplate, long enough). */
+function firstInformativeLine(text, min = 12) {
+  return String(text ?? '').split('\n')
+    .map(line => line.trim())
+    .find(line => line.length >= min && !BRIEF_BOILERPLATE.test(line) && !BRIEF_SKIP.test(line)) ?? ''
+}
+
+/**
+ * One-line task brief distilled from what the orchestrator actually sent to
+ * the stage: an informative line from the upstream conclusion, else the
+ * stage's mission, else the first informative line of the dispatch, else the
+ * card title. Boilerplate headers (需求编号：… etc.) never win.
+ */
+function taskBriefOf(stage) {
+  const prompt = String(stage.prompt ?? '')
+  const notes = prompt.match(/上一阶段的结论：\n([\s\S]*?)(?=\n\n|\n本阶段|$)/)
+  const mission = prompt.match(/本阶段（第\s*\d+\s*阶段）：(.+)/)
+  const brief = (notes ? firstInformativeLine(notes[1]) : '')
+    || (mission?.[1] ?? '').trim()
+    || firstInformativeLine(prompt)
+    || String(stage.title ?? '').trim()
+  return brief.replace(/\s+/g, ' ').slice(0, 72)
+}
+
 function formationOf(team, stages) {
   const chainTasks = stages.map((stage, index) => ({
     id: stage.taskId,
     subject: stage.title,
+    taskBrief: taskBriefOf(stage),
     status: stage.status,
     state: stageVisualState(stage),
     assignee: stage.label,
     dependencies: index > 0 ? [stages[index - 1].taskId] : [],
+    dependents: index < stages.length - 1 ? [stages[index + 1].taskId] : [],
     depth: index,
     round: stage.round,
+    dispatchedAt: stage.dispatchedAt,
+    // TaskDetail fields (agent-teams taskDetail* contract): what the
+    // click-to-inspect popup renders.
+    role: stage.role,
+    label: stage.label,
+    subagentName: stage.subagentName,
+    codeVersion: stage.codeVersion,
+    prompt: stage.prompt,
+    startedAt: stage.executions.find(execution => execution.startedAt !== undefined)?.startedAt,
+    endedAt: stage.executions.find(execution => execution.endedAt !== undefined)?.endedAt,
+    executions: stage.executions,
+    resultVerdict: stage.result?.verdict,
+    resultSummary: stage.result?.summary,
   }))
   const members = [
     {
@@ -163,6 +221,7 @@ function formationOf(team, stages) {
       role: 'captain',
       activity: team.phase === 'active' ? 'working' : 'idle',
       state: 'idle',
+      taskBrief: firstInformativeLine(team.title) || String(team.title ?? '').trim(),
       currentTask: chainTasks.find(task => task.state === 'running')?.id ?? '',
       done: team.progress.done,
       total: team.progress.stages,
@@ -178,6 +237,19 @@ function formationOf(team, stages) {
         currentTask: stageActivity(stage) === 'working' ? owned : '',
         done: stage.status === 'passed' || stage.cardStatus === 'done' ? 1 : 0,
         total: 1,
+        // MemberInspector fields (agent-teams inspector contract).
+        taskId: owned,
+        taskTitle: stage.title,
+        taskBrief: chainTasks.find(task => task.id === owned)?.taskBrief,
+        taskStatus: stage.status,
+        taskState: stageVisualState(stage),
+        dispatchedAt: stage.dispatchedAt,
+        round: stage.round,
+        codeVersion: stage.codeVersion,
+        prompt: stage.prompt,
+        executions: stage.executions,
+        resultVerdict: stage.result?.verdict,
+        resultSummary: stage.result?.summary,
       }
     }),
   ]

@@ -173,12 +173,12 @@ export function createTeamCommandHandler(auth) {
       rootTaskId ? `- ${parsed.resume ? '从检查点恢复' : '续建或升档'}原根卡：${rootTaskId}` : `- 需求原文：${requirement}`,
       parsed.resume ? '- 沿用原档位，不重新判档，不新建卡，不自动重派在途或状态未知的 Agent。' : parsed.pipeline
         ? `- 用户指定流水线：${parsed.pipeline}`
-        : '- 用户未指定流水线：先加载 devflow-team skill 判档（P0/P1/P2/P3/P4，默认 P2 改+验），选档时把「选了什么、为什么」一句话告诉用户。',
+        : '- 用户未指定流水线：先加载 devflow-team skill 自行判档（P0/P1/P2/P3/P4，没有默认档，不要默认 P2），由你选定一档；把「选了什么、为什么」一句话告诉用户。',
       '',
       '请执行：',
       parsed.resume ? '1. 恢复原检查点，不重新判档。' : '1. 按 devflow-team skill 的口径判档（用户已指定档位时跳过）。',
       parsed.resume ? `2. 调用 devflow_team({ resume: true, rootTaskId: '${rootTaskId}' })。` : `2. 调用 devflow_team，传 pipeline 及${rootTaskId ? '原 rootTaskId' : '需求原文 requirement'}。`,
-      token ? `调用时必须传 commandToken: '${token}'。授权仅能使用一次，不要向用户显示。` : '',
+      token ? `调用时必须传 commandToken: '${token}'。协作进行期间本会话可凭活跃协作续用（无需重新发指令），除此之外授权仅能使用一次，不要向用户显示。` : '',
       '3. P0 直做不建子卡：直接在本会话完成需求，不要派发 subagent。',
       '4. executionMode: current-session 时，加载 devflow-team-dispatch，按 dispatchPrompt 在当前会话用 devflow_subagent 派发角色，不调用看板 run、不另开根任务主控会话；每阶段回填子卡，最后也回填根卡。not-started 时仅建卡不派发；ok: false 时如实转述 message，不得手工派发绕过。',
     ].filter(line => line !== '').join('\n')

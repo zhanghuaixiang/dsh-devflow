@@ -682,3 +682,65 @@ test('三个插件均关闭时不注册任何功能', () => {
   applyTeam(context, { enabled: false })
   for (const registry of [tools, commands, skills, sections]) assert.equal(registry.size, 0)
 })
+
+test('sessionGrant 放行时透传模型参数，不套用旧命令绑定', async () => {
+  const auth = createCommandAuth('/devflow-team', (input, parsed) => ({ ...input, forced: parsed.x }), {
+    sessionGrant: (args, exec) => exec?.agent?.session?.id === 'owner',
+  })
+  const tool = auth.protect({
+    parameters: { properties: {}, required: [] },
+    execute: async input => input,
+  })
+  const agent = { session: { id: 'owner' } }
+  const commandToken = auth.issue(agent, { x: 1 })
+  assert.deepEqual(await tool.execute({ commandToken, q: 'a' }, { agent }), { q: 'a', forced: 1 })
+  // 令牌已消费：放行路径透传新参数，不套用旧命令解析结果。
+  assert.deepEqual(await tool.execute({ commandToken: 'stale', q: 'b' }, { agent }), { q: 'b' })
+  // 无活跃协作的会话仍然拒绝。
+  await assert.rejects(tool.execute({ commandToken: 'stale', q: 'c' }, { agent: { session: { id: 'other' } } }), /未授权/)
+})
+
+test('活跃协作放行：同会话可续用与升档原根卡，跨会话与新建仍被拦', async () => {
+  const { context, tools } = registrationContext()
+  const rootCard = {
+    id: 'root-1',
+    title: '原始需求',
+    description: '原始需求原文',
+    tags: [{ name: 'DevFlow' }, { name: 'P2' }],
+    status: 'running',
+    executions: [],
+    integrations: { 'devflow-session': { active: true, sessionId: 'owner', executionBaseline: 0 } },
+  }
+  const board = {
+    snapshot: () => ({ tasks: [rootCard] }),
+    registerExtension() {},
+    apply(actionId, action) {
+      if (action.kind === 'create') throw new Error('Create denied')
+      return { tasks: [rootCard] }
+    },
+  }
+  const get = context.get
+  context.get = name => name === 'taskBoard' ? board : get(name)
+  context.tools.get = () => ({})
+  applyMain(context)
+  applyTeam(context)
+  const team = tools.get('devflow_team').tool
+  const exec = { agent: { session: { id: 'owner' } } }
+
+  // 同一根卡升档续建：授权闸放行（无命令令牌，凭活跃协作），一路走到建卡才被看板夹具拒绝。
+  const upgraded = await team.execute({ requirement: '占位', pipeline: 'P4', rootTaskId: 'root-1' }, exec)
+  assert.equal(upgraded.ok, false)
+  assert.equal(upgraded.reason, 'board-refused')
+  assert.match(upgraded.message, /Create denied/)
+
+  // 不带 rootTaskId 的新建仍被 session-busy 拦截，指向活跃根卡。
+  const busy = await team.execute({ requirement: '另一条需求', pipeline: 'P2' }, exec)
+  assert.equal(busy.ok, false)
+  assert.equal(busy.reason, 'session-busy')
+  assert.match(busy.message, /root-1/)
+
+  // 其他会话既不能新建，也不能续用同一根卡。
+  const other = { agent: { session: { id: 'other' } } }
+  await assert.rejects(team.execute({ requirement: '占位', pipeline: 'P2' }, other), /未授权/)
+  await assert.rejects(team.execute({ rootTaskId: 'root-1', pipeline: 'P2' }, other), /未授权/)
+})
